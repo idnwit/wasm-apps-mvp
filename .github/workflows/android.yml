@@ -47,10 +47,12 @@ jobs:
 
   emulator:
     needs: build-apk
-    # macOS arm64 runner: the Android emulator gets Hypervisor.framework
-    # acceleration. ubuntu-latest has no /dev/kvm here, and emulator 37.x
-    # refuses -accel off ("set ANDROID_I_WANT_MY_TCG=yes"), so TCG is not viable.
-    runs-on: macos-15
+    # No GH runner has CPU acceleration: ubuntu lacks /dev/kvm (emulator 37
+    # refuses -accel off), macOS lacks HVF. Fall back to TCG software
+    # emulation via ANDROID_I_WANT_MY_TCG — slow boot, so allow 30 min.
+    # AOSP "default" image + API 30 keeps the TCG boot as short as possible
+    # (app minSdk is 24).
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -59,11 +61,15 @@ jobs:
           path: apk
       - name: Boot emulator, install, launch, screenshot
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          ANDROID_I_WANT_MY_TCG: "yes"
         with:
-          api-level: 34
-          target: google_apis
-          arch: arm64-v8a
+          api-level: 30
+          target: default
+          arch: x86_64
+          cores: 4
           profile: pixel_6
+          emulator-boot-timeout: 1800
           disable-animations: true
           emulator-options: >-
             -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
