@@ -29,6 +29,13 @@ tags = ["kit"]
 desc = "WasmRuntime port: the contract every wasm host implements"
 
 [[brick]]
+name = "app-client"
+members = ["app-client"]
+independent = true
+tags = ["kit"]
+desc = "Sans-I/O client session: mirrored trees + UI guest frame/action flow"
+
+[[brick]]
 name = "room-core"
 members = ["room-core"]
 independent = true
@@ -173,6 +180,16 @@ to = "tag:app"
 reason = "A binary only boots an app (P8)"
 
 # ---- links (the kit-out edges that need them) ----
+
+[[link]]
+from = "app-client"
+to = "proto"
+reason = "Frame requests, scenes and changes use the wire types"
+
+[[link]]
+from = "app-client"
+to = "app-host"
+reason = "The UI guest is driven through the WasmRuntime/WasmInstance ports"
 
 [[link]]
 from = "room-core"

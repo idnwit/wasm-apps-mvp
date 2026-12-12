@@ -1,0 +1,13 @@
+[package]
+name = "app-client"
+description = "Sans-I/O client session for wasm app packages: mirrored committed trees plus the UI guest frame/action loop."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+app-host.workspace = true
+proto.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -13,6 +13,7 @@
 //! # HTTP API (same as the room worker)
 //!
 //! - `GET  /health`                              → `ok`
+//! - `GET  /apps`                                → `{"apps":[{id,pkg}]}` catalog
 //! - `GET  /rooms/{room}/apps/{app}/state`       → `{rev, trees}`
 //! - `POST /rooms/{room}/apps/{app}/action`      body [`RunRequest`] → output + `rev`
 //! - `GET  /rooms/{room}/apps/{app}/frame?user=&now=` → [`Scene`] JSON bytes
@@ -130,6 +131,7 @@ pub async fn run(args: WebDemoArgs) -> std::io::Result<()> {
         .fallback_service(ServeDir::new(args.packages_dir));
     if !args.static_only {
         app = app
+            .route("/apps", get(apps_catalog))
             .route("/rooms/{room}/apps/{app}/state", get(room_state))
             .route("/rooms/{room}/apps/{app}/action", post(room_action))
             .route("/rooms/{room}/apps/{app}/frame", get(room_frame))
@@ -142,6 +144,15 @@ pub async fn run(args: WebDemoArgs) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(&args.addr).await?;
     println!("web-demo listening on http://{}", args.addr);
     axum::serve(listener, app.with_state(state)).await
+}
+
+/// `GET /apps` → `{"apps":[{id,pkg}]}`: the package catalog as plain
+/// JSON — the HTTP-only counterpart of the WS `hello` apps array, for
+/// clients that cannot (or choose not to) open a socket. `pkg` links
+/// resolve like `hello`'s: `--public-url` or the request's Host header.
+async fn apps_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let base = state.package_base(&headers);
+    respond_json(Ok(json!({ "apps": catalog(&state.packages_dir, &base) })))
 }
 
 async fn room_state(
