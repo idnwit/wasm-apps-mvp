@@ -1,4 +1,4 @@
-# PT-0002: Guest ABI — host gọi wasm qua linear memory, exports `fn(u32)->u32`
+# PT-0002: Guest ABI — host calls wasm via linear memory, exports `fn(u32)->u32`
 
 | Field   | Value      |
 |---------|------------|
@@ -7,18 +7,19 @@
 | Authors | giangndm   |
 | Created | 2026-12-12 |
 | Updated | 2026-12-12 |
-| Owns    | guest ABI: request/response bytes qua linear memory tại export-provided pointer, call-target là export `fn(u32)->u32` |
+| Owns    | guest ABI: request/response bytes via linear memory at export-provided pointers, call targets are `fn(u32)->u32` exports |
 
-Abstract. Host cần gọi code wasm như một function call có request/response, trên mọi runtime, không WASI không
-imports. Guest là plain wasm module export `memory`, hai hàm `in_ptr`/`out_ptr` trả offset buffer, và một tập
-export call-target chữ ký `fn(u32)->u32`: host ghi input bytes vào `in_ptr`, gọi export với input length, đọc
-`out_len` bytes tại `out_ptr`. `describe` export trả contract của guest; `snapshot`/`restore` cho host migrate
-draft state giữa các instance. ABI là toàn bộ interface nên cùng bytes chạy trên JIT, interpreter hay JS bridge.
-Artifact nói ABI này được phân phối dưới dạng [PT-0001](pt-0001-wasm-app-package.md).
+Abstract. A host needs to call wasm code like a function call with request/response, on every runtime, no WASI,
+no imports. A guest is a plain wasm module exporting `memory`, two functions `in_ptr`/`out_ptr` returning buffer
+offsets, and a set of call-target exports with signature `fn(u32)->u32`: the host writes input bytes at
+`in_ptr`, calls the export with the input length, reads `out_len` bytes at `out_ptr`. The `describe` export
+returns the guest's contract; `snapshot`/`restore` let the host migrate draft state between instances. The ABI
+is the whole interface, so the same bytes run on JIT, interpreter or JS bridge. Artifacts speaking this ABI are
+distributed as [PT-0001](pt-0001-wasm-app-package.md).
 
 ## Memory protocol
 
-Là gì: cách request/response bytes đi qua linear memory của guest.
+What it is: how request/response bytes travel through the guest's linear memory.
 
 ```
 guest linear memory
@@ -33,111 +34,122 @@ host: n = export(len)               // fn(u32) -> u32
 host: output ← memory[out_ptr .. out_ptr+n]
 ```
 
-- Mọi call-target là `fn(u32)->u32`: arg là input length, return là output length; payload không tự mang prefix.
-- `in_ptr()`/`out_ptr()` trả offset ổn định; guest reserve capacity ngay lần gọi đầu nên host cache địa chỉ suốt
-  đời instance.
-- Buffer cap là `const` của guest SDK (`IN_CAP`, `OUT_CAP`); input clamp, output truncate — guest giữ response nhỏ.
-- Export không cần input (`describe`, `snapshot`) host vẫn gọi theo cùng signature, với len 0.
-- Host kiểm `out_ptr + n` nằm trong memory trước khi đọc; length guest nói dối là protocol error.
-- Payload là bytes thuần; JSON là convention của app layer phía trên ABI.
+- Every call target is `fn(u32)->u32`: the argument is the input length, the return is the output length; the
+  payload carries no prefix of its own.
+- `in_ptr()`/`out_ptr()` return stable offsets; the guest reserves capacity on the first call, so the host
+  caches the addresses for the instance's lifetime.
+- Buffer caps are guest SDK `const`s (`IN_CAP`, `OUT_CAP`); input is clamped, output truncated — the guest keeps
+  responses small.
+- Exports that need no input (`describe`, `snapshot`) are still called by the host with the same signature,
+  with len 0.
+- The host checks that `out_ptr + n` lies inside memory before reading; a guest-reported length outside memory
+  is a protocol error.
+- Payloads are raw bytes; JSON is a convention of the app layer above the ABI.
 
 ## Exports
 
-Là gì: catalogue export một guest phải có; hai profile theo loại guest.
+What it is: the catalogue of exports a guest must have; two profiles by guest kind.
 
-| Export | Signature | Vai trò |
+| Export | Signature | Role |
 |---|---|---|
-| `memory` | linear memory | kênh bytes duy nhất |
-| `in_ptr`, `out_ptr` | `() -> u32` | offset hai buffer |
-| `describe` | `(u32)->u32` | trả contract: id, abi, version, actions |
-| `run` / `frame` | `(u32)->u32` | call-target chính (logic / view) |
-| `snapshot`, `restore` | `(u32)->u32` | export / nạp lại draft state |
+| `memory` | linear memory | the only byte channel |
+| `in_ptr`, `out_ptr` | `() -> u32` | offsets of the two buffers |
+| `describe` | `(u32)->u32` | returns the contract: id, abi, version, actions |
+| `run` / `frame` | `(u32)->u32` | main call target (logic / view) |
+| `snapshot`, `restore` | `(u32)->u32` | export / reload draft state |
 
-- Hai profile: logic guest (`describe`, `run`, `snapshot`, `restore`) giữ state; view guest (`describe`, `frame`)
-  stateless.
-- `describe` là self-description: host đọc contract mà không cần manifest.
-- Snapshot/restore là cặp theo profile: view guest không có, host không gọi.
-- ABI identifier (`name/rev`) xuất hiện trong `describe` output và manifest; đổi contract = bump version.
+- Two profiles: logic guests (`describe`, `run`, `snapshot`, `restore`) hold state; view guests (`describe`,
+  `frame`) are stateless.
+- `describe` is self-description: the host reads the contract without a manifest.
+- snapshot/restore are a per-profile pair: view guests do not have them, the host does not call them.
+- The ABI identifier (`name/rev`) appears in `describe` output and the manifest; changing the contract =
+  bumping the version.
 
 ## Call sequence
 
-Là gì: một call từ phía host.
+What it is: one call from the host side.
 
 ```mermaid
 sequenceDiagram
     participant H as Host
     participant G as Guest
-    H->>G: in_ptr(), out_ptr() — một lần, cache
-    loop mỗi request
-        H->>G: ghi input bytes tại in_ptr
+    H->>G: in_ptr(), out_ptr() — once, cached
+    loop per request
+        H->>G: write input bytes at in_ptr
         H->>G: n = export(len)
-        G-->>H: đọc n bytes tại out_ptr
+        G-->>H: read n bytes at out_ptr
     end
 ```
 
-- Call tuần tự per instance; host serialize truy cập vì guest single-threaded.
-- Guest xử lý xong mới trả; không có async, callback hay streaming trong MVP.
-- Mỗi call độc lập về mặt ABI; state guest sống trong instance giữa các call.
+- Calls are sequential per instance; the host serializes access because the guest is single-threaded.
+- The guest returns only when done; no async, callbacks or streaming in the MVP.
+- Each call is ABI-independent; guest state lives in the instance between calls.
 
 ## Guest implementation
 
-Là gì: phía guest chỉ là handler `fn(&[u8])->Vec<u8>` cộng plumbing export.
+What it is: the guest side is just a `fn(&[u8])->Vec<u8>` handler plus export plumbing.
 
-- Guest viết một handler per export: đọc input từ buffer, trả bytes handler sinh ra.
-- State giữ trong thread-local/static của guest; host không thấy, chỉ thấy bytes.
-- Guest không có I/O, clock hay randomness — mọi input đến qua bytes; time do host truyền trong request.
-- Sai input guest trả error payload trong output; trap là bug, host bắt thành typed error.
+- A guest writes one handler per export: read input from the buffer, return the bytes the handler produces.
+- State lives in the guest's thread-local/statics; the host cannot see it, only the bytes.
+- The guest has no I/O, clock or randomness — all input arrives as bytes; time is passed by the host in the
+  request.
+- On bad input the guest returns an error payload in the output; a trap is a bug, the host catches it as a
+  typed error.
 
 ## State migration
 
-Là gì: `snapshot`/`restore` cho host đổi instance mà draft state không mất.
+What it is: `snapshot`/`restore` let the host swap instances without losing draft state.
 
-- Sau mỗi call thành công host gọi `snapshot` và lưu blob opaque.
-- Khi cần instance mới — restart, đổi runtime, hibernate — host instantiate rồi gọi `restore` với blob đó.
-- Snapshot opaque với host: chỉ guest hiểu format; host lưu và echo nguyên văn.
-- View guest stateless bỏ qua cặp này; mỗi call của nó là pure function của input.
+- After every successful call the host calls `snapshot` and stores the opaque blob.
+- When a new instance is needed — restart, runtime switch, hibernate — the host instantiates and calls
+  `restore` with that blob.
+- The snapshot is opaque to the host: only the guest understands the format; the host stores and echoes it
+  verbatim.
+- Stateless view guests skip this pair; each of their calls is a pure function of the input.
 
-## Limits và failure
+## Limits and failure
 
-- Host áp resource limits lúc instantiate: fuel per call và trần linear memory; guest vượt → limit error, host
-  không panic.
-- Trap, missing export hay sai signature → typed host error; mọi lỗi guest-side đều thành error value.
-- Host không bao giờ tin length guest trả mà không kiểm nó nằm trong memory.
+- The host applies resource limits at instantiate: per-call fuel and a linear-memory cap; exceeding them → a
+  limit error, the host does not panic.
+- Trap, missing export or wrong signature → a typed host error; every guest-side error becomes an error value.
+- The host never trusts a guest-returned length without checking it lies within memory.
 
 ## Test
 
-- Pointer ổn định qua nhiều call; input/output round-trip đúng bytes; clamp/truncate ở cap.
-- `snapshot` → `restore` trên instance mới tái tạo draft; view guest không cần cặp export này.
-- Guest trap hay trả length ngoài memory thành host error, không panic.
+- Pointers stay stable across calls; input/output round-trips the exact bytes; clamp/truncate at the caps.
+- `snapshot` → `restore` on a new instance recreates the draft; view guests do not need this export pair.
+- A guest trap or an out-of-memory length becomes a host error, not a panic.
 
-## Giới hạn
+## Limits
 
-| Không giải quyết | Ghi chú |
+| Does not solve | Note |
 |---|---|
-| Streaming hay payload rất lớn | Một buffer in, một buffer out; payload lớn chunk ở app layer |
-| Concurrent calls per instance | Calls tuần tự; song song hoá là việc host nhân instance |
-| Guest tự gọi host | Không có imports — guest không chủ động gọi ra |
+| Streaming or very large payloads | One in buffer, one out buffer; large payloads are chunked at the app layer |
+| Concurrent calls per instance | Calls are sequential; parallelism is the host multiplying instances |
+| Guest calling the host | No imports — the guest cannot call out on its own |
 
-## Nhược điểm
+## Drawbacks
 
-- Copy qua linear memory hai chiều tốn một memcpy mỗi chiều; payload lớn chậm.
-- Signature `fn(u32)->u32` không mang type — lỗi protocol chỉ lộ khi decode payload.
-- JSON-per-call có chi phí encode/decode; ABI không quan tâm nhưng app layer chịu.
+- Copying through linear memory both ways costs one memcpy per direction; large payloads are slow.
+- The `fn(u32)->u32` signature carries no type — protocol errors only surface when decoding the payload.
+- JSON-per-call has encode/decode cost; the ABI does not care but the app layer pays.
 
-## Các alternative đã cân nhắc
+## Alternatives considered
 
-| Alternative | Lý do không chọn |
+| Alternative | Why not chosen |
 |---|---|
-| WASI | Expose filesystem/env/clock — phá "bytes in, bytes out" và portability |
-| Host-defined imports | Mỗi runtime một interface; bytes mất tính portable |
-| Component Model / WIT | Canonical ABI nặng; MVP cần surface nhỏ review được |
-| Multi-value hay typed params | Một signature duy nhất đủ cho request/response |
+| WASI | Exposes filesystem/env/clock — breaks "bytes in, bytes out" and portability |
+| Host-defined imports | Every runtime gets its own interface; bytes lose portability |
+| Component Model / WIT | The canonical ABI is heavy; the MVP needs a small reviewable surface |
+| Multi-value or typed params | One signature suffices for request/response |
 
-## Ví dụ: dùng trong hệ thống này
+## Example: use in this system
 
-- `crates/kits/app-abi` cung cấp helper buffer và macro `server_exports!`/`ui_exports!` sinh exports;
-  `IN_CAP`, `OUT_CAP` là const của guest SDK.
-- `crates/kits/app-host` định nghĩa port `WasmRuntime`/`WasmInstance::call(export, &[u8])`; adapter wasmtime/wasmi
-  ghi input tại `in_ptr`, gọi `TypedFunc<u32,u32>`, đọc `out_ptr`.
-- Guests `counter-*`/`poll-*` viết handler `fn(&[u8])->Vec<u8>`; `describe` trả `{id, abi, version, actions}`.
-- `room-core` gọi `snapshot` sau mỗi dispatch thành công và `restore` khi guest mới wake; UI guest chỉ có `frame`.
+- `crates/kits/app-abi` provides buffer helpers and the `server_exports!`/`ui_exports!` macros that generate
+  exports; `IN_CAP`, `OUT_CAP` are guest SDK consts.
+- `crates/kits/app-host` defines the `WasmRuntime`/`WasmInstance::call(export, &[u8])` port; the
+  wasmtime/wasmi adapters write input at `in_ptr`, call `TypedFunc<u32,u32>`, read `out_ptr`.
+- Guests `counter-*`/`poll-*` write `fn(&[u8])->Vec<u8>` handlers; `describe` returns `{id, abi, version,
+  actions}`.
+- `room-core` calls `snapshot` after every successful dispatch and `restore` when a guest wakes; UI guests
+  only have `frame`.

@@ -1,4 +1,4 @@
-# PT-0003: Scene contract — UI là data, renderer chỉ diễn giải
+# PT-0003: Scene contract — UI is data, the renderer only interprets
 
 | Field   | Value      |
 |---------|------------|
@@ -7,17 +7,13 @@
 | Authors | giangndm   |
 | Created | 2026-12-12 |
 | Updated | 2026-12-12 |
-| Owns    | scene contract: view function (state, viewer, now) → scene data tree; renderer là dumb interpreter diff structural |
+| Owns    | scene contract: view function (state, viewer, now) → scene data tree; the renderer is a dumb interpreter doing structural diffs |
 
-Abstract. UI không được mô tả bằng widget toolkit của platform: nó là một tree of typed nodes — data thuần —
-do một view function pure sinh ra từ input đã khai báo. Renderer — GPU native, DOM, mobile — chỉ là dumb
-interpreter: walk tree, dựng element, forward intent nguyên văn, diff hai scene liên tiếp để patch tối thiểu.
-Cùng input cho cùng tree nên live render, replay và headless test đi chung một đường. Scene là data:
-serialize, hash và snapshot-test được. Pattern độc lập với wasm, transport và platform.
+Abstract. UI is not described with a platform's widget toolkit: it is a tree of typed nodes — pure data — produced by a pure view function from declared inputs. The renderer — GPU native, DOM, mobile — is only a dumb interpreter: walk the tree, build elements, forward intents verbatim, diff two consecutive scenes for a minimal patch. Same input gives the same tree, so live render, replay and headless tests share one path. The scene is data: serializable, hashable and snapshot-testable. The pattern is independent of wasm, transport and platform.
 
-## Scene là data
+## Scene is data
 
-Là gì: toàn bộ UI cần vẽ là một tree các node typed; không widget, không callback.
+What it is: everything the UI needs to draw is a tree of typed nodes; no widgets, no callbacks.
 
 ```
 Scene
@@ -29,29 +25,29 @@ Scene
     └── Input { label, value, action }
 ```
 
-| Kind | Payload | Nghĩa |
+| Kind | Payload | Meaning |
 |---|---|---|
-| `column`, `row` | `children[]` | layout dọc / ngang |
-| `text` | `text` | nội dung tĩnh |
-| `button` | `label`, `action` | intent khi kích hoạt |
-| `input` | `label`, `value`, `action` | field text + intent khi submit |
+| `column`, `row` | `children[]` | vertical / horizontal layout |
+| `text` | `text` | static content |
+| `button` | `label`, `action` | intent on activation |
+| `input` | `label`, `value`, `action` | text field + intent on submit |
 
-- Scene là một giá trị data trọn vẹn: serialize, hash, diff và snapshot-test được. Producer không biết renderer nào tồn tại.
-- Mỗi kind có payload cố định; thêm kind hay đổi payload là thay đổi contract, phải version.
-- `action` là data opaque, không phải callback: renderer gửi nguyên payload khi user kích hoạt; với `input` nó merge giá trị field vào template trước khi gửi.
+- A scene is a complete data value: serializable, hashable, diffable and snapshot-testable. The producer does not know which renderer exists.
+- Each kind has a fixed payload; adding a kind or changing a payload is a contract change and must be versioned.
+- `action` is opaque data, not a callback: the renderer sends the payload verbatim when the user activates it; for `input` it merges the field value into the template before sending.
 
-## View function thuần
+## Pure view function
 
-Là gì: scene là output của `view(state, viewer, now)` — một pure function.
+What it is: the scene is the output of `view(state, viewer, now)` — a pure function.
 
-- Input khai báo trước: state view đã commit (read-only), viewer identity và dữ liệu scoped theo viewer, và `now` do caller đưa vào.
-- View function không wall clock, randomness, I/O hay state ẩn giữa các call; mọi thứ nó cần đến qua input — kể cả ephemeral input như presence nếu scope có.
-- Cùng input cho cùng scene, byte-identical: điều kiện để replay và headless render đi cùng đường live.
-- Nó emit toàn bộ scene mỗi call; không tính diff — diff là việc của renderer.
+- Inputs are declared up front: the committed view state (read-only), viewer identity and viewer-scoped data, and `now` supplied by the caller.
+- The view function has no wall clock, randomness, I/O or hidden state between calls; everything it needs arrives via input — including ephemeral input like presence if scoped.
+- Same input gives the same scene, byte-identical: the condition for replay and headless render to follow the live path.
+- It emits the whole scene every call; it does not diff — diffing is the renderer's job.
 
-## Vòng đời một frame
+## Lifecycle of a frame
 
-Là gì: đường đi của một scene từ state tới pixels và intent quay về.
+What it is: the path of a scene from state to pixels and the intent coming back.
 
 ```mermaid
 sequenceDiagram
@@ -61,67 +57,67 @@ sequenceDiagram
     participant A as Authority
     S->>V: view(state, viewer, now)
     V-->>S: scene (data tree)
-    S->>R: scene mới
-    R->>R: diff với scene trước, patch tối thiểu
+    S->>R: new scene
+    R->>R: diff with previous scene, minimal patch
     R-->>S: action payload (user intent)
-    S->>A: gửi intent lên
-    A-->>S: committed changes → state view mới
-    S->>V: view(...) cho scene tiếp theo
+    S->>A: send intent up
+    A-->>S: committed changes → new view state
+    S->>V: view(...) for the next scene
 ```
 
-- View chạy lại mỗi khi input đổi: committed change đến, hoặc ephemeral input đổi.
-- Scene không đổi thì diff ra rỗng: renderer không mutation gì.
+- The view reruns whenever an input changes: a committed change arrives, or ephemeral input changes.
+- If the scene does not change the diff comes out empty: the renderer mutates nothing.
 
-## Renderer dumb
+## The dumb renderer
 
-Là gì: renderer chỉ diễn giải tree thành element của platform; nó không biết app logic là gì.
+What it is: the renderer only interprets the tree into platform elements; it does not know what the app logic is.
 
-- Renderer walk tree đệ quy; mỗi kind map sang element native theo theme của renderer. Mọi platform hiểu cùng tree → cùng một UI.
-- Renderer không đọc state, không chạy app logic, không quyết định nội dung ngoài mapping kind→element và theme.
-- Renderer sở hữu transient view state: text đang gõ chưa submit, caret, focus, scroll, selection. Scene không mang chúng.
-- Node identity là đường dẫn vị trí trong cây (index path), không phải id producer đặt: subtree không đổi giữ nguyên element và view state cục bộ của nó.
-- Scene mới không được xoá transient state đó: draft local thắng committed value cho tới khi submit.
+- The renderer walks the tree recursively; each kind maps to a native element per the renderer's theme. Every platform understands the same tree → the same UI.
+- The renderer does not read state, does not run app logic, decides no content beyond the kind→element mapping and theme.
+- The renderer owns transient view state: unsubmitted typing, caret, focus, scroll, selection. The scene does not carry them.
+- Node identity is the positional path in the tree (index path), not a producer-set id: an unchanged subtree keeps its element and local view state.
+- A new scene must not erase that transient state: the local draft wins over the committed value until submit.
 
-## Diff scene
+## Scene diff
 
-Là gì: hai scene liên tiếp diff cấu trúc cho update tối thiểu.
+What it is: two consecutive scenes structurally diffed for minimal updates.
 
-- Diff so kind và payload từng node theo vị trí; subtree giống hệt không bị đụng.
-- Reorder hay chèn con làm subtree tại vị trí đó thành "mới": view state cục bộ của nó mất. Producer nên giữ cấu trúc ổn định giữa các frame.
-- Chi phí update tỉ lệ phần tree đổi, không tỉ lệ toàn scene.
+- The diff compares kind and payload of each node by position; identical subtrees are untouched.
+- Reordering or inserting children makes the subtree at that position "new": its local view state is lost. Producers should keep the structure stable across frames.
+- Update cost is proportional to the changed part of the tree, not the whole scene.
 
-## Giới hạn
+## Limits
 
-| Không giải quyết | Ghi chú |
+| Does not solve | Note |
 |---|---|
-| Styling/theme per app | Scene chỉ nói cấu trúc + intent; theme thuộc renderer |
-| Rich content (ảnh, media, canvas) | Vocabulary cố định; mở rộng = contract change có version |
-| Stable identity khi reorder | Khoá = vị trí; reorder con mất view state cục bộ subtree đó |
-| Continuous animation | Scene là snapshot per call; animation cần kênh ephemeral riêng |
+| Styling/theme per app | The scene only says structure + intent; theme belongs to the renderer |
+| Rich content (images, media, canvas) | Fixed vocabulary; extending it = a versioned contract change |
+| Stable identity on reorder | Key = position; reordering children loses that subtree's local view state |
+| Continuous animation | The scene is a per-call snapshot; animation needs a separate ephemeral channel |
 
-## Nhược điểm
+## Drawbacks
 
-- View function trả full tree mỗi call: encode/decode cost tỉ lệ kích thước UI, không tỉ lệ thay đổi; diff giảm platform ops chứ không giảm payload.
-- Vocabulary chung buộc mọi UI về một denominator; widget lạ phải chờ contract mở rộng.
-- Không có escape hatch: UI không diễn tả được bằng tree tĩnh thì không render được.
+- The view function returns the full tree every call: encode/decode cost scales with UI size, not with the change; diffing cuts platform ops, not payload.
+- The shared vocabulary forces every UI into one denominator; unfamiliar widgets must wait for a contract extension.
+- No escape hatch: UI that cannot be expressed as a static tree cannot be rendered.
 
-## Các alternative đã cân nhắc
+## Alternatives considered
 
-| Alternative | Lý do không chọn |
+| Alternative | Why not chosen |
 |---|---|
-| Producer gọi trực tiếp UI toolkit | Mất portability; mỗi platform một bản app logic |
-| Widget tree retained phía client | App logic rò vào client; hai nơi phải sửa khi đổi UI |
-| HTML/string markup | Không typed, không diff sạch, không portable |
-| Binary scene format | Mất debuggability; text encoding đủ ở quy mô này, có thể thêm sau |
+| Producer calls the UI toolkit directly | Loses portability; one app-logic copy per platform |
+| Retained widget tree on the client | App logic leaks into the client; two places to fix when UI changes |
+| HTML/string markup | Not typed, no clean diff, not portable |
+| Binary scene format | Loses debuggability; text encoding is enough at this scale, can be added later |
 
-## Ví dụ: dùng trong hệ thống này
+## Example: use in this system
 
-- [`proto::Scene`/`Node`](../../crates/kits/proto/src/lib.rs): đúng 5 kind `column`, `row`, `text`, `button`, `input`; `Scene { root }`.
-- [`ui-gpui`](../../crates/adapters/ui-gpui/src/lib.rs): `SceneView` interpreter trên GPUI; `input` read-only — MVP gap.
-- [`web/ui-demo/index.html`](../../web/ui-demo/index.html): DOM interpreter với keyed diff theo index-path, MutationObserver làm ground truth; `_dirty` giữ text chưa submit.
-- Guests `counter-ui`, `poll-ui` export `frame` stateless: `FrameRequest { user, now, trees }` → `Scene`.
-- [`app-client::frame`](../../crates/kits/app-client/src/lib.rs): build request từ mirror rồi trả Scene; `shell` và mobile demo dùng chung session core.
+- [`proto::Scene`/`Node`](../../crates/kits/proto/src/lib.rs): exactly 5 kinds `column`, `row`, `text`, `button`, `input`; `Scene { root }`.
+- [`ui-gpui`](../../crates/adapters/ui-gpui/src/lib.rs): `SceneView` interpreter on GPUI; `input` is read-only — MVP gap.
+- [`web/ui-demo/index.html`](../../web/ui-demo/index.html): DOM interpreter with keyed diff by index-path, MutationObserver as ground truth; `_dirty` holds unsubmitted text.
+- Guests `counter-ui`, `poll-ui` export stateless `frame`: `FrameRequest { user, now, trees }` → `Scene`.
+- [`app-client::frame`](../../crates/kits/app-client/src/lib.rs): builds the request from the mirror then returns the Scene; `shell` and the mobile demo share the same session core.
 
-## Câu hỏi chưa giải quyết
+## Open questions
 
-- Node set tối thiểu có đủ cho app thật không: khi nào cần mở rộng vocabulary (rich text, list động, style hint) mà không phá contract.
+- Is the minimal node set enough for real apps: when must the vocabulary grow (rich text, dynamic lists, style hints) without breaking the contract.

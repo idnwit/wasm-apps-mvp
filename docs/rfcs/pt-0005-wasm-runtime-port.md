@@ -1,4 +1,4 @@
-# PT-0005: Wasm runtime port — một port hẹp để cùng guest bytes chạy trên runtime capability khác nhau
+# PT-0005: Wasm runtime port — one narrow port so the same guest bytes run on runtimes of different capability
 
 | Field   | Value      |
 |---------|------------|
@@ -7,19 +7,20 @@
 | Authors | giangndm   |
 | Created | 2026-12-12 |
 | Updated | 2026-12-12 |
-| Owns    | wasm runtime port: instantiate + call export qua linear memory, để guest chạy trên JIT, interpreter hay managed runtime |
+| Owns    | wasm runtime port: instantiate + call exports through linear memory, so guests run on JIT, interpreter or managed runtimes |
 
-Abstract. Cùng một guest wasm phải chạy được trên nhiều host runtime: JIT nhanh nhưng cần quyền compile
-guest bytes, interpreter chậm nhưng chạy được nơi platform cấm compile, managed runtime của nền tảng thì
-dùng sẵn engine có sẵn. Pattern: một port hẹp hai method — `instantiate` module bytes thành instance,
-`call` một export theo tên với input/output qua linear memory — cộng `Limits` và error contract thống
-nhất. Mỗi platform map port lên knob riêng của runtime; guest không biết mình đang chạy ở đâu. Export
-`snapshot`/`restore` cho phép guest state sống sót qua restart, hibernate và đổi runtime. Pattern này
-execute các guest theo ABI của [PT-0002](pt-0002-guest-abi.md) và là nền cho mọi host chạy guest.
+Abstract. The same wasm guest must run on many host runtimes: JIT is fast but needs permission to compile
+guest bytes, an interpreter is slow but runs where platforms forbid compilation, and a platform's managed
+runtime reuses an existing engine. Pattern: one narrow two-method port — `instantiate` module bytes into an
+instance, `call` a named export with input/output through linear memory — plus a unified `Limits` and error
+contract. Each platform maps the port onto its runtime's own knobs; the guest does not know where it runs. The
+`snapshot`/`restore` exports let guest state survive restart, hibernate and runtime changes. The pattern
+executes guests per the [PT-0002](pt-0002-guest-abi.md) ABI and is the foundation for every host that runs
+guests.
 
 ## Port
 
-Là gì: contract tối thiểu giữa host và guest — hai method, không hơn.
+What it is: the minimal contract between host and guest — two methods, no more.
 
 ```mermaid
 sequenceDiagram
@@ -29,84 +30,92 @@ sequenceDiagram
     H->>P: instantiate(module bytes, limits)
     P-->>H: instance handle
     H->>P: call(export name, input bytes)
-    P->>G: write input vào in_ptr, gọi export(input len)
+    P->>G: write input to in_ptr, call export(input len)
     G-->>P: output length
-    P-->>H: output bytes từ out_ptr
+    P-->>H: output bytes from out_ptr
 ```
 
-- Port expose đúng `instantiate` và `call`. Không lộ store, memory handle, typed func hay module handle.
-- Guest export `memory`, `in_ptr()`, `out_ptr()` và các call target theo ABI; wire shape thuộc
-  [PT-0002](pt-0002-guest-abi.md), port không định nghĩa lại.
-- Call tuần tự per instance; instance sở hữu store/memory riêng nên host không cần thread-safe.
-- Một runtime giữ nhiều instance; engine/module có thể share, store thì không.
-- Export lookup được cache per instance sau lần gọi đầu; tên export là `&'static str`.
+- The port exposes exactly `instantiate` and `call`. No store, memory handle, typed func or module handle
+  leaks.
+- The guest exports `memory`, `in_ptr()`, `out_ptr()` and call targets per the ABI; the wire shape belongs to
+  [PT-0002](pt-0002-guest-abi.md), the port does not redefine it.
+- Calls are sequential per instance; each instance owns its own store/memory so the host need not be
+  thread-safe.
+- One runtime holds many instances; engine/module can be shared, stores cannot.
+- Export lookup is cached per instance after the first call; export names are `&'static str`.
 
 ## Limits
 
-Là gì: resource budget áp lúc instantiate, map sang knob riêng của từng runtime.
+What it is: a resource budget applied at instantiate time, mapped onto each runtime's own knobs.
 
-| Limit | Ý nghĩa | Map sang |
+| Limit | Meaning | Maps to |
 |---|---|---|
-| `fuel` | Budget thực thi mỗi call, đơn vị native của runtime; `None` = platform default | fuel metering của runtime |
-| `max_memory` | Trần linear memory bytes per instance | store memory cap |
+| `fuel` | Execution budget per call, in the runtime's native unit; `None` = platform default | the runtime's fuel metering |
+| `max_memory` | Cap on linear memory bytes per instance | store memory cap |
 
-- Budget là per-call: host re-arm trước mỗi `call`, một call dài không ăn vào call sau.
-- Đơn vị fuel là runtime-native: cùng giá trị không đồng nghĩa cùng wall-clock trên hai runtime.
-- Port không hứa wall-clock bound. Nơi cần time budget cứng, adapter expose thêm knob (epoch/timeout)
-  thay vì giả định fuel quy đổi được.
-- Vượt limit là lỗi `Limit`, phân biệt với trap thường.
+- The budget is per-call: the host re-arms before each `call`, so one long call does not eat into the next.
+- The fuel unit is runtime-native: the same value does not mean the same wall-clock on two runtimes.
+- The port promises no wall-clock bound. Where a hard time budget is needed, the adapter exposes an extra knob
+  (epoch/timeout) rather than assuming fuel converts.
+- Exceeding a limit is a `Limit` error, distinct from an ordinary trap.
 
 ## Error contract
 
-Là gì: một error enum thống nhất để guest misbehaviour không bao giờ panic host.
+What it is: one unified error enum so guest misbehaviour never panics the host.
 
-| Variant | Khi nào |
+| Variant | When |
 |---|---|
-| instantiate | module bytes không compile/instantiate được |
-| missing export | export bắt buộc thiếu hoặc sai signature |
-| memory | ghi input / đọc output qua linear memory fail |
-| trap | guest trap trong một call |
-| limit | guest vượt resource limit |
-| bad length | export trả length ngoài vùng output đọc được |
+| instantiate | module bytes fail to compile/instantiate |
+| missing export | a required export is missing or has the wrong signature |
+| memory | writing input / reading output through linear memory fails |
+| trap | the guest traps inside a call |
+| limit | the guest exceeds a resource limit |
+| bad length | the export returns a length outside the readable output region |
 
-- Adapter dịch lỗi native của runtime sang contract; `reason` giữ chuỗi gốc để debug.
-- Mọi lỗi guest-side là error value trả về caller; host MUST NOT panic trên guest xấu.
+- The adapter translates the runtime's native errors into the contract; `reason` keeps the original string for
+  debugging.
+- Every guest-side error is an error value returned to the caller; the host MUST NOT panic on a bad guest.
 
 ## State migration: snapshot/restore
 
-Là gì: cặp export để guest-private state sống sót qua instance restart và đổi runtime.
+What it is: an export pair so guest-private state survives instance restarts and runtime changes.
 
-- Guest giữ draft state riêng, host giữ committed state — split đó thuộc [PT-0004](pt-0004-split-guest-model.md).
-- Guest export `snapshot` (trả bytes opaque) và `restore` (nhận bytes đó).
-- Host lưu snapshot verbatim sau mỗi commit, gọi `restore` trên instance mới; không parse nội dung.
-- Nhờ đó state migrate qua: hibernate/wake, process restart, đổi adapter, đổi version runtime —
-  miễn ABI guest ổn định. Snapshot format thuộc guest, host chỉ là carrier.
+- The guest holds its own draft state, the host holds committed state — that split belongs to
+  [PT-0004](pt-0004-split-guest-model.md).
+- The guest exports `snapshot` (returns opaque bytes) and `restore` (takes those bytes).
+- The host stores the snapshot verbatim after every commit, calls `restore` on the new instance; it does not
+  parse the contents.
+- This lets state migrate across: hibernate/wake, process restart, adapter changes, runtime version changes —
+  as long as the guest ABI is stable. The snapshot format belongs to the guest; the host is only a carrier.
 
-## Chọn adapter
+## Choosing an adapter
 
-Là gì: cùng guest bytes, ba capability profile của platform.
+What it is: same guest bytes, three platform capability profiles.
 
-| Profile | Khi nào | Đánh đổi |
+| Profile | When | Trade-off |
 |---|---|---|
-| JIT/native | platform cho compile guest bytes lúc runtime | nhanh nhất; cần quyền code-gen |
-| Interpreter | platform cấm compile (policy, sandbox) | chậm hơn; cùng bytes, cùng port |
-| Managed/JS bridge | platform có sẵn wasm engine (browser) | phụ thuộc engine của platform |
+| JIT/native | platform allows compiling guest bytes at runtime | fastest; needs code-gen permission |
+| Interpreter | platform forbids compilation (policy, sandbox) | slower; same bytes, same port |
+| Managed/JS bridge | platform already has a wasm engine (browser) | depends on the platform's engine |
 
-- Capability profile là quyết định deploy, không phải guest concern: guest compile một lần, chạy mọi nơi.
-- Mỗi adapter implement trên mọi backend platform hỗ trợ, hoặc nói rõ backend nào bị bỏ qua.
+- The capability profile is a deployment decision, not a guest concern: the guest compiles once and runs
+  everywhere.
+- Each adapter is implemented on every platform backend it supports, or says plainly which backends are left
+  out.
 
-## Ví dụ: dùng trong hệ thống này
+## Example: use in this system
 
 - Port: `crates/kits/app-host` — `WasmRuntime::instantiate`, `WasmInstance::call`, `Limits`, `HostError`.
-- Adapters: `crates/adapters/host-wasmtime` (desktop `shell`, `pack`, `web-demo` — JIT native) và
-  `crates/adapters/host-wasmi` (RoomDO trên workerd — JIT bị cấm, interpreter thuần Rust chạy trong
-  wasm của DO; cũng build được cho `wasm32-unknown-unknown` nên browser/test dùng được).
-- `Limits::default()` đặt sẵn fuel budget per call và memory cap. Guest server export
-  `describe`/`run`/`snapshot`/`restore`, UI guest export `describe`/`frame`.
-- `room-core` gọi `snapshot` sau mỗi commit và `restore` khi guest mới wake — DO hibernate xong
-  instance mới nhận lại state.
+- Adapters: `crates/adapters/host-wasmtime` (desktop `shell`, `pack`, `web-demo` — native JIT) and
+  `crates/adapters/host-wasmi` (RoomDO on workerd — JIT is forbidden, a pure-Rust interpreter running inside the
+  DO's wasm; also builds for `wasm32-unknown-unknown` so browsers/tests can use it).
+- `Limits::default()` sets a fuel budget per call and a memory cap. Server guests export
+  `describe`/`run`/`snapshot`/`restore`, UI guests export `describe`/`frame`.
+- `room-core` calls `snapshot` after every commit and `restore` when a guest wakes up — once the DO hibernates,
+  the new instance gets its state back.
 
-## Câu hỏi chưa giải quyết
+## Open questions
 
-- Epoch/wall-clock budget chưa có trong `Limits`; thêm khi có workload cần bound cứng.
-- Adapter JS-bridge cho managed runtime của browser chưa viết — port đã đủ hẹp để thêm sau.
+- Epoch/wall-clock budget is not yet in `Limits`; add it when a workload needs a hard bound.
+- The JS-bridge adapter for the browser's managed runtime is not written yet — the port is narrow enough to add
+  later.

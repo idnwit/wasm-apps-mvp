@@ -1,4 +1,4 @@
-# PT-0006: Minimal delta session — catalog, action uplink, path-delta downlink, fold và scene diff
+# PT-0006: Minimal delta session — catalog, action uplink, path-delta downlink, fold and scene diff
 
 | Field   | Value      |
 |---------|------------|
@@ -7,20 +7,21 @@
 | Authors | giangndm   |
 | Created | 2026-12-12 |
 | Updated | 2026-12-12 |
-| Owns    | minimal delta session: hello catalog → load view artifact → opaque action uplink → broadcast path deltas → client fold, reframe và scene diff |
+| Owns    | minimal delta session: hello catalog → load view artifact → opaque action uplink → broadcast path deltas → client fold, reframe and scene diff |
 
-Abstract. Nhiều client cùng xem và sửa state của các extension cài sẵn trên một authority. Session tối
-thiểu gồm: server chào catalog extension kèm link artifact; client tải view artifact về chạy local; client
-gửi action opaque; server commit qua logic guest authoritative rồi broadcast delta mức path cho mọi
-subscriber; mỗi client fold delta vào replica local, chạy lại view function và renderer diff scene mới
-với scene cũ, chỉ patch node đổi. Đây là subset tối thiểu — ordering log, idempotency, replay và
-presence nằm ngoài phạm vi. Pattern compose [PT-0003](pt-0003-scene-contract.md) (scene là output của
-view function), [PT-0004](pt-0004-split-guest-model.md) (logic guest authoritative, view guest pure)
-và [PT-0005](pt-0005-wasm-runtime-port.md) (view artifact chạy trên runtime nào cũng được).
+Abstract. Many clients view and edit the state of installed extensions on one authority. The minimal session:
+the server greets with an extension catalog plus artifact links; the client downloads the view artifact to run
+locally; the client sends opaque actions; the server commits through the authoritative logic guest then
+broadcasts path-level deltas to every subscriber; each client folds deltas into its local replica, reruns the
+view function, and the renderer diffs the new scene against the old, patching only changed nodes. This is the
+minimal subset — log ordering, idempotency, replay and presence are out of scope. The pattern composes
+[PT-0003](pt-0003-scene-contract.md) (scene is the view function's output),
+[PT-0004](pt-0004-split-guest-model.md) (authoritative logic guest, pure view guest) and
+[PT-0005](pt-0005-wasm-runtime-port.md) (the view artifact runs on any runtime).
 
-## Luồng session
+## Session flow
 
-Là gì: đường đi của một action từ client intent tới scene đã patch trên mọi subscriber.
+What it is: the path of an action from client intent to a patched scene on every subscriber.
 
 ```mermaid
 sequenceDiagram
@@ -32,112 +33,116 @@ sequenceDiagram
     S-->>C: hello: catalog {extension → artifact link}
     C->>P: fetch manifest + view artifact
     C->>S: fetch state snapshot
-    C->>V: instantiate trên runtime của client
-    loop mỗi action
-        C->>S: action opaque + extension đích
-        S->>S: decode, commit qua logic guest
-        S-->>C: action_result (chỉ sender)
-        S-->>C: changes: path deltas (mọi subscriber)
-        C->>C: fold deltas vào replica, rev mới
-        C->>V: view(state, viewer, now) → scene mới
-        C->>C: diff scene mới vs cũ, patch node đổi
+    C->>V: instantiate on the client's runtime
+    loop per action
+        C->>S: opaque action + target extension
+        S->>S: decode, commit via logic guest
+        S-->>C: action_result (sender only)
+        S-->>C: changes: path deltas (every subscriber)
+        C->>C: fold deltas into replica, new rev
+        C->>V: view(state, viewer, now) → new scene
+        C->>C: diff new scene vs old, patch changed nodes
     end
 ```
 
 ## Message catalogue
 
-Là gì: toàn bộ bề mặt protocol của session tối thiểu.
+What it is: the whole protocol surface of the minimal session.
 
-| Hướng | Message | Tới ai | Nội dung |
+| Direction | Message | To whom | Content |
 |---|---|---|---|
-| S→C | `hello` | mỗi subscriber, ngay khi connect | catalog: extension id + link package |
-| C→S | `action` | server | extension đích + action opaque |
-| S→C | `changes` | mọi subscriber của scope | rev + danh sách path delta |
-| S→C | `action_result` | chỉ sender | ok + rev + output, hoặc error |
-| S→C | `error` | sender | frame không thuộc protocol |
+| S→C | `hello` | every subscriber, right at connect | catalog: extension id + package link |
+| C→S | `action` | server | target extension + opaque action |
+| S→C | `changes` | every subscriber of the scope | rev + list of path deltas |
+| S→C | `action_result` | sender only | ok + rev + output, or error |
+| S→C | `error` | sender | frame outside the protocol |
 
-- `changes` đi tới mọi subscriber kể cả sender; `action_result` chỉ tới sender.
-- Frame không phải action được trả `error`, không ảnh hưởng session.
-- Transport push (socket) hay HTTP request/response đều kích hoạt cùng một commit path và cùng broadcast.
+- `changes` reaches every subscriber including the sender; `action_result` reaches only the sender.
+- A frame that is not an action gets an `error` reply without affecting the session.
+- Push transport (socket) or HTTP request/response both trigger the same commit path and the same broadcast.
 
-## Catalog và bootstrap
+## Catalog and bootstrap
 
-Là gì: cách client biết extension nào tồn tại và lấy đủ đồ chơi để render.
+What it is: how the client learns which extensions exist and gets everything it needs to render.
 
-- `hello` là message đầu tiên sau connect; catalog là danh sách `{id, link package}`.
-- Client chọn extension → fetch manifest, verify hash của view artifact theo manifest, rồi fetch artifact.
-- Client fetch full state snapshot một lần (`{rev, trees}`) để seed replica; extension chưa có state = rỗng.
-- View artifact instantiate trên runtime của client qua port của [PT-0005](pt-0005-wasm-runtime-port.md).
-- Client không bao giờ chạy logic guest; nó chỉ giữ replica và view artifact.
+- `hello` is the first message after connect; the catalog is a list of `{id, package link}`.
+- The client picks an extension → fetches the manifest, verifies the view artifact's hash per the manifest, then
+  fetches the artifact.
+- The client fetches the full state snapshot once (`{rev, trees}`) to seed the replica; an extension with no
+  state = empty.
+- The view artifact instantiates on the client's runtime via the [PT-0005](pt-0005-wasm-runtime-port.md) port.
+- The client never runs the logic guest; it only keeps the replica and the view artifact.
 
 ## Action uplink
 
-Là gì: intent opaque đi lên, không mang state.
+What it is: an opaque intent going up, carrying no state.
 
-- Một loại message uplink duy nhất: extension đích + action bytes; cùng shape trên mọi transport.
-- Server decode action bằng registration của extension rồi chạy logic guest authoritative
-  ([PT-0004](pt-0004-split-guest-model.md)); guest quyết định commit hay reject.
-- Reject → không commit, không broadcast; sender chỉ nhận `action_result` lỗi.
-- Mọi commit đi qua một đường duy nhất: hai transport khác nhau không được có semantics khác nhau.
+- One single uplink message kind: target extension + action bytes; same shape on every transport.
+- The server decodes the action using the extension's registration then runs the authoritative logic guest
+  ([PT-0004](pt-0004-split-guest-model.md)); the guest decides commit or reject.
+- Reject → no commit, no broadcast; the sender only gets an `action_result` error.
+- Every commit goes through a single path: two different transports must not have different semantics.
 
 ## Delta downlink
 
-Là gì: chỉ path đã chạm được gửi, cho tất cả subscriber.
+What it is: only touched paths are sent, to all subscribers.
 
-- Mỗi commit thành công → một `changes` frame `{rev, [{path, op}]}` broadcast tới mọi subscriber.
-- Delta ở mức path: set hoặc delete giá trị tại một path — không gửi full state, không nested patch.
-- `rev` tăng đúng một mỗi commit; client chỉ cần lưu giá trị mới nhất.
-- Subscriber chậm hoặc lỡ frame → resync bằng full-state fetch; session tối thiểu không có replay cursor.
-- Client chỉ fold delta của extension đang mở; extension khác resync khi được chọn lại.
+- Every successful commit → one `changes` frame `{rev, [{path, op}]}` broadcast to every subscriber.
+- Path-level deltas: set or delete a value at a path — no full state, no nested patch.
+- `rev` increments by exactly one per commit; the client only needs to keep the latest value.
+- A slow subscriber or a missed frame → resync via full-state fetch; the minimal session has no replay cursor.
+- The client only folds deltas of the open extension; other extensions resync when selected again.
 
-## Client fold và reframe
+## Client fold and reframe
 
-Là gì: replica local cập nhật rồi view function chạy lại để sinh scene mới.
+What it is: the local replica updates, then the view function reruns to produce a new scene.
 
-- Replica local là flat map `path → value` cộng `rev`; apply delta là set/delete tuyệt đối tại path,
-  nên re-apply cùng delta là no-op.
-- Sau mỗi fold, client chạy lại view function `(state, viewer, now) → scene` của
-  [PT-0003](pt-0003-scene-contract.md); view guest là pure function của input.
-- Renderer diff scene mới với scene cũ theo cấu trúc node, patch chỉ node đổi.
-- Node được định danh bởi đường dẫn vị trí trong scene tree; subtree không đổi giữ nguyên view state
-  cục bộ (draft input, caret, scroll, focus).
+- The local replica is a flat `path → value` map plus `rev`; applying a delta is an absolute set/delete at a
+  path, so re-applying the same delta is a no-op.
+- After each fold, the client reruns [PT-0003](pt-0003-scene-contract.md)'s view function
+  `(state, viewer, now) → scene`; the view guest is a pure function of input.
+- The renderer diffs the new scene against the old by node structure, patching only changed nodes.
+- Nodes are identified by their position path in the scene tree; unchanged subtrees keep their local view state
+  (draft input, caret, scroll, focus).
 
-## Resync và fallback
+## Resync and fallback
 
-Là gì: full state luôn là câu trả lời khi delta không còn dùng được.
+What it is: full state is always the answer when deltas stop being usable.
 
-- Reconnect hay nghi lỡ frame → fetch lại state snapshot, ghi đè replica, render lại từ đầu.
-- HTTP-only client: POST action cho uplink, GET state cho resync; không cần socket vẫn đúng semantics.
-- Không có cursor, sequence per client hay acknowledgement nào trong session tối thiểu.
+- Reconnect or suspected missed frames → refetch the state snapshot, overwrite the replica, render from
+  scratch.
+- HTTP-only client: POST action for uplink, GET state for resync; no socket still gives correct semantics.
+- There is no cursor, per-client sequence or acknowledgement in the minimal session.
 
-## Giới hạn
+## Limits
 
-| Không giải quyết | Ghi chú |
+| Not solved | Note |
 |---|---|
-| Ordering toàn cục, log cursor, replay | Chỉ arrival order + `rev`; resume = full-state fetch |
-| Idempotency, dedup action | Retry của client có thể commit hai lần; cần call id ở tầng trên |
-| Recording | Không có log; state chỉ là kết quả các commit đã qua |
-| Presence | Không có kênh ephemeral nào |
-| Optimistic draft | Client chỉ render confirmed state; mọi mutation là một round trip |
-| Per-reader filtering | Broadcast đi tới mọi subscriber; mọi extension trong scope đều nhận delta của nhau |
+| Global ordering, log cursor, replay | Only arrival order + `rev`; resume = full-state fetch |
+| Idempotency, action dedup | A client retry may commit twice; needs a call id at a higher layer |
+| Recording | No log; state is only the result of past commits |
+| Presence | No ephemeral channel |
+| Optimistic draft | The client renders only confirmed state; every mutation is a round trip |
+| Per-reader filtering | Broadcast reaches every subscriber; every extension in scope receives each other's deltas |
 
-## Ví dụ: dùng trong hệ thống này
+## Example: use in this system
 
-- Server WS: `crates/apps/web-demo` `GET /rooms/{room}/ws` — `hello {room, apps:[{id,pkg}]}`;
-  client gửi `{"type":"action","app","req"}`; commit xong server broadcast
-  `{"type":"changes","app","rev","changes"}` tới mọi subscriber và trả
-  `{"type":"action_result",...}` cho sender. `POST .../action` đi cùng dispatch path và cũng broadcast.
-- Commit path: `room-core::Room::dispatch` — guest `run` → changes → apply vào tree map → `rev+1` →
+- Server WS: `crates/apps/web-demo` `GET /rooms/{room}/ws` — `hello {room, apps:[{id,pkg}]}`; the client sends
+  `{"type":"action","app","req"}`; once committed the server broadcasts
+  `{"type":"changes","app","rev","changes"}` to every subscriber and returns `{"type":"action_result",...}` to
+  the sender. `POST .../action` goes through the same dispatch path and also broadcasts.
+- Commit path: `room-core::Room::dispatch` — guest `run` → changes → apply into the tree map → `rev+1` →
   `snapshot`.
-- Client: `crates/kits/app-client` là session core sans-I/O (trees map + `rev` +
-  `apply_changes`/`apply_state_response`/`apply_action_response`/`frame`); `web/ui-demo/index.html`
-  là transport + renderer: catalog từ `hello`, queue `changes` tới khi state sẵn sàng, keyed DOM diff
-  patch chỉ node đổi, MutationObserver đếm mutation thật làm ground truth.
-- Biến thể: `crates/apps/room` (RoomDO trên workerd) hiện chỉ có HTTP — cùng semantics commit,
-  chưa có broadcast channel, state persist vào DO storage thay vì memory.
+- Client: `crates/kits/app-client` is the sans-I/O session core (trees map + `rev` +
+  `apply_changes`/`apply_state_response`/`apply_action_response`/`frame`); `web/ui-demo/index.html` is the
+  transport + renderer: catalog from `hello`, queues `changes` until state is ready, keyed DOM diff patches
+  only changed nodes, a MutationObserver counting real mutations as ground truth.
+- Variant: `crates/apps/room` (RoomDO on workerd) currently has only HTTP — same commit semantics, no broadcast
+  channel yet, state persists into DO storage instead of memory.
 
-## Câu hỏi chưa giải quyết
+## Open questions
 
-- Khi nào cần nâng cấp lên full delta protocol (cursor, reader set, draft): khi resume bằng full state
-  trở nên đắt hoặc extension cần optimistic UI.
-- Broadcast queue hữu hạn: subscriber lag quá xa phải resync — ngưỡng nào là đủ cho workload thật.
+- When to upgrade to a full delta protocol (cursor, reader set, draft): when resuming via full state gets
+  expensive or extensions need optimistic UI.
+- The broadcast queue is finite: subscribers lagging too far must resync — what threshold is enough for real
+  workloads.
