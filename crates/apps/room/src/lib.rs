@@ -10,17 +10,24 @@
 //!
 //! # HTTP API (forwarded through `/rooms/{room}/...` to the DO)
 //!
+//! - `GET  /health`
+//! - `GET  /rooms/{room}/state`                    → managed room domain `{rev, trees}` (PT-0008)
+//! - `POST /rooms/{room}/apps`   body `{"app","pkg"?}` → install into the
+//!   managed domain; package fetched + sha256-verified eagerly, `{rev, changes}` back
+//! - `DELETE /rooms/{room}/apps/{app}`             → uninstall: drops the
+//!   registry record, guest instances and the app domain (state loss — PT-0008 MVP)
 //! - `GET  /rooms/{room}/apps/{app}/state`  → `{rev, trees}`
 //! - `POST /rooms/{room}/apps/{app}/action` body [`RunRequest`] → `RunOutput` + `rev`
 //! - `GET  /rooms/{room}/apps/{app}/frame?user=&now=` → [`Scene`] JSON
 //!
 //! Guests load lazily on first use and are cached for the DO's lifetime;
 //! committed state persists in DO storage and is restored into fresh guest
-//! instances after hibernation.
+//! instances after hibernation. There is no WebSocket channel — HTTP
+//! commits have no fan-out here (PT-0008 deltas are web-demo only for now).
 
 use app_host::{Limits, WasmInstance, WasmRuntime};
 use proto::{Manifest, RunRequest};
-use room_core::Room;
+use room_core::{ROOM_DOMAIN, Room, RoomError};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -38,7 +45,7 @@ const DEFAULT_PACKAGE_BASE: &str = "http://localhost:8123";
 fn demo_cors() -> Cors {
     Cors::new()
         .with_origins(["*"])
-        .with_methods([Method::Get, Method::Post, Method::Options])
+        .with_methods([Method::Get, Method::Post, Method::Delete, Method::Options])
         .with_allowed_headers(["content-type"])
 }
 
@@ -60,8 +67,10 @@ async fn route(req: Request, env: Env) -> Result<Response> {
     if segs.first() == Some(&"health") {
         return Response::ok("ok");
     }
-    // /rooms/{room}/apps/{app}/... → forward to the DO as /apps/{app}/...
-    if segs.len() >= 4 && segs[0] == "rooms" && segs[2] == "apps" {
+    // /rooms/{room}/... → forward to the DO with the prefix stripped.
+    // Covers /apps/{app}/..., /apps (install) and /state (managed room
+    // domain, PT-0008); anything deeper under those prefixes 404s in the DO.
+    if segs.len() >= 3 && segs[0] == "rooms" && (segs[2] == "apps" || segs[2] == "state") {
         let ns = env.durable_object("ROOM")?;
         let stub = ns.id_from_name(segs[1])?.get_stub()?;
         return forward(stub, req, segs[1]).await;
@@ -149,12 +158,29 @@ impl DurableObject for RoomDO {
             .split('/')
             .map(str::to_string)
             .collect();
+        let method = req.method();
+        // Managed-domain routes (PT-0008), stripped of `/rooms/{room}`:
+        // `/state`, `/apps` (install) and `/apps/{app}` (uninstall).
+        match (method.as_ref(), segs.first().map(String::as_str)) {
+            ("GET", Some("state")) if segs.len() == 1 => return self.room_state(),
+            ("POST", Some("apps")) if segs.len() == 1 => return self.install(&mut req).await,
+            ("DELETE", Some("apps")) if segs.len() == 2 => {
+                return self.uninstall(&segs[1]).await;
+            }
+            _ => {}
+        }
         if segs.len() < 3 || segs[0] != "apps" {
             return Response::error("bad path", 404);
         }
         let app = segs[1].clone();
+        // PT-0008: `room` is the managed domain's sync id — no guest
+        // domain may claim it or its deltas would fold into the wrong
+        // client mirror.
+        if app == ROOM_DOMAIN {
+            return Response::error("reserved app id", 400);
+        }
         let op = segs[2..].join("/");
-        match (req.method().as_ref(), op.as_str()) {
+        match (method.as_ref(), op.as_str()) {
             ("GET", "state") => self.state_response(&app),
             ("POST", "action") => self.action(&mut req, &app).await,
             ("GET", "frame") => self.frame(&app, &url).await,
@@ -164,6 +190,114 @@ impl DurableObject for RoomDO {
 }
 
 impl RoomDO {
+    /// `GET /state` → the managed room domain's `{rev, trees}` (PT-0008):
+    /// room metadata plus the installed-app registry at `apps/{app}`.
+    fn room_state(&self) -> Result<Response> {
+        let room = self.room.borrow();
+        let domain = room.room_domain();
+        Response::from_json(&json!({
+            "rev": domain.rev,
+            "trees": domain.trees,
+        }))
+    }
+
+    /// `POST /apps` body `{"app","pkg"?}` → install into the managed
+    /// domain (PT-0008). The package is fetched and sha256-verified
+    /// eagerly so a bad package fails fast; the guest itself still loads
+    /// lazily on first use. `pkg` defaults to `{PACKAGE_BASE}/{app}` and
+    /// is the link recorded for clients — guest loading stays keyed by
+    /// app id under `PACKAGE_BASE` (MVP: `pkg` is informational).
+    async fn install(&self, req: &mut Request) -> Result<Response> {
+        #[derive(serde::Deserialize)]
+        struct InstallBody {
+            app: String,
+            pkg: Option<String>,
+        }
+        let body: InstallBody = match req.json().await {
+            Ok(b) => b,
+            Err(e) => return Response::error(format!("bad request: {e}"), 400),
+        };
+        let app = body.app;
+        if !valid_app_id(&app) || app == ROOM_DOMAIN {
+            return Response::error(format!("bad app id `{app}`"), 400);
+        }
+        let pkg = body
+            .pkg
+            .unwrap_or_else(|| format!("{}/{}", self.package_base.trim_end_matches('/'), app));
+        if let Err(e) = self.verify_package(&app).await {
+            return Response::error(format!("package: {e}"), 502);
+        }
+        let managed = {
+            let mut room = self.room.borrow_mut();
+            match room.install(&app, &pkg) {
+                Ok(m) => m,
+                Err(RoomError::ReservedApp(_)) => {
+                    return Response::error("reserved app id", 400);
+                }
+                Err(e) => return Response::error(format!("install: {e}"), 500),
+            }
+        };
+        if let Err(e) = self.persist().await {
+            return Response::error(e, 500);
+        }
+        Response::from_json(&json!({
+            "rev": managed.rev,
+            "changes": managed.changes,
+        }))
+    }
+
+    /// `DELETE /apps/{app}` → uninstall (PT-0008): removes the registry
+    /// path, bumps the room rev and destroys the guest domain plus its
+    /// live guest instances — state loss is the MVP decision.
+    async fn uninstall(&self, app: &str) -> Result<Response> {
+        if !valid_app_id(app) {
+            return Response::error(format!("bad app id `{app}`"), 400);
+        }
+        let u = self.room.borrow_mut().uninstall(app);
+        {
+            let mut guests = self.guests.borrow_mut();
+            guests.remove(app);
+            guests.remove(&ui_key(app));
+        }
+        if let Err(e) = self.persist().await {
+            return Response::error(e, 500);
+        }
+        Response::from_json(&json!({
+            "rev": u.rev,
+            "changes": u.changes,
+        }))
+    }
+
+    /// Eager package check for install: fetch `manifest.json` + wasm
+    /// files from the package base and verify sha256 — the same checks
+    /// [`RoomDO::ensure_guest`] runs lazily.
+    async fn verify_package(&self, app: &str) -> Result<(), String> {
+        let (manifest, server_wasm, ui_wasm) = self.fetch_package(app).await?;
+        verify_hash(&manifest, "server.wasm", &server_wasm)?;
+        match &ui_wasm {
+            Some(ui) => verify_hash(&manifest, "ui/ui.wasm", ui)?,
+            // Declared but not served = broken package; neither
+            // declared nor served = a server-only app.
+            None if manifest.files.contains_key("ui/ui.wasm") => {
+                return Err("package declares ui/ui.wasm but it was not served".to_string());
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Writes the committed [`Room`] to DO storage; failure is reported,
+    /// not hidden.
+    async fn persist(&self) -> Result<(), String> {
+        let saved =
+            serde_json::to_string(&*self.room.borrow()).map_err(|e| format!("encode room: {e}"))?;
+        self.state
+            .storage()
+            .put(STATE_KEY, saved)
+            .await
+            .map_err(|e| format!("persist: {e}"))
+    }
+
     fn state_response(&self, app: &str) -> Result<Response> {
         let room = self.room.borrow();
         let Some(state) = room.app(app) else {
@@ -199,14 +333,8 @@ impl RoomDO {
         };
         value["rev"] = json!(dispatch.rev);
         // Persist committed state; failure to persist is reported, not hidden.
-        let saved = serde_json::to_string(&*self.room.borrow());
-        match saved {
-            Ok(s) => {
-                if let Err(e) = self.state.storage().put(STATE_KEY, s).await {
-                    return Response::error(format!("persist: {e}"), 500);
-                }
-            }
-            Err(e) => return Response::error(format!("encode room: {e}"), 500),
+        if let Err(e) = self.persist().await {
+            return Response::error(e, 500);
         }
         Response::from_json(&value)
     }
@@ -300,6 +428,12 @@ impl RoomDO {
 
 fn ui_key(app: &str) -> String {
     format!("{app}#ui")
+}
+
+/// `app` must be a single safe path segment: it becomes a URL path
+/// component under `/apps/` and a key in the managed domain's tree map.
+fn valid_app_id(app: &str) -> bool {
+    !app.is_empty() && app != "." && app != ".." && !app.contains('/') && !app.contains('\\')
 }
 
 fn verify_hash(manifest: &Manifest, rel: &str, bytes: &[u8]) -> Result<(), String> {

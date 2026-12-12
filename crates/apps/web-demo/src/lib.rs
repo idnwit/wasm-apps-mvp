@@ -14,6 +14,15 @@
 //!
 //! - `GET  /health`                              → `ok`
 //! - `GET  /apps`                                → `{"apps":[{id,pkg}]}` catalog
+//! - `GET  /rooms/{room}/state`                  → room-domain `{rev, trees}` (PT-0008)
+//! - `POST /rooms/{room}/apps`                   body `{"app","pkg"?}` → install into
+//!   the managed room domain; `{rev, changes}` back, deltas broadcast as
+//!   `changes{domain:"room"}`. `pkg` defaults to `{public-base}/{app}`;
+//!   the package is verified (manifest + sha256) before commit — guest
+//!   instantiation stays lazy.
+//! - `DELETE /rooms/{room}/apps/{app}`           → uninstall: removes the
+//!   registry path, bumps room rev, drops guest instances and the app
+//!   domain (state loss — PT-0008 MVP); `{rev, changes}` back.
 //! - `GET  /rooms/{room}/apps/{app}/state`       → `{rev, trees}`
 //! - `POST /rooms/{room}/apps/{app}/action`      body [`RunRequest`] → output + `rev`
 //!   (`ctx.now` is always server-stamped; `ctx.id`/`actor` pass through
@@ -25,11 +34,14 @@
 //! # WebSocket delta-sync + presence (`/rooms/{room}/ws`)
 //!
 //! On connect the transport issues a session id and the server sends
-//! `{"type":"hello","room":..,"client_id":"c1","apps":[{"id":..,"pkg":..}]}`
+//! `{"type":"hello","room":..,"client_id":"c1","room_rev":N,"apps":[{"id":..,"pkg":..}]}`
 //! where `apps` is the package catalog scanned fresh from
 //! `--packages-dir` (every subdirectory with a `manifest.json`, sorted by
-//! `id`; `pkg` is `{public-base}/{id}`). `client_id` is `c{n}` per room,
-//! issued once per connection — the client never picks it (PT-0009).
+//! `id`; `pkg` is `{public-base}/{id}`) and `room_rev` is the managed
+//! room domain's revision (PT-0008) so a reconnecting client can skip the
+//! `GET /rooms/{room}/state` refetch when it already holds that rev.
+//! `client_id` is `c{n}` per room, issued once per connection — the
+//! client never picks it (PT-0009).
 //!
 //! Client text frames are `{"type":"action","app":..,"req":<RunRequest>}`
 //! and `{"type":"identify","name":..}` (self-declared display name,
@@ -40,11 +52,15 @@
 //! `ctx.role` still passes through: no auth layer assigns roles yet.
 //!
 //! A successful dispatch — over WS *or* HTTP `/action` — broadcasts
-//! `{"type":"changes","app":..,"rev":..,"changes":[<Change>]}` to every
-//! subscriber of the room and answers the sender
+//! `{"type":"changes","domain":..,"app":..,"rev":..,"changes":[<Change>]}`
+//! to every subscriber of the room and answers the sender
 //! `{"type":"action_result","app":..,"ok":true,"rev":..,"output":..}` or
 //! `{"type":"action_result","app":..,"ok":false,"error":..}`.
-//! Non-action frames get `{"type":"error","error":..}`.
+//! `domain` is the PT-0008 sync-domain tag: the app id for guest-domain
+//! commits, `"room"` for managed-domain commits (install/uninstall).
+//! `app` is the pre-PT-0008 field kept for wire compatibility — it
+//! carries the same value as `domain` and is deprecated; new clients
+//! must read `domain`. Non-action frames get `{"type":"error","error":..}`.
 //!
 //! Presence is ephemeral and travels on the same subscriber broadcast as
 //! a distinct frame kind — it never enters room state, never bumps `rev`,
@@ -85,14 +101,14 @@ use axum::{
     },
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
 };
-use proto::{Manifest, RunOutput, RunRequest};
-use room_core::Room;
+use proto::{Change, Manifest, RunOutput, RunRequest};
+use room_core::{Managed, ROOM_DOMAIN, Room, RoomError, Uninstall};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -189,6 +205,9 @@ pub async fn run(args: WebDemoArgs) -> std::io::Result<()> {
     if !args.static_only {
         app = app
             .route("/apps", get(apps_catalog))
+            .route("/rooms/{room}/state", get(room_domain_state))
+            .route("/rooms/{room}/apps", post(room_install))
+            .route("/rooms/{room}/apps/{app}", delete(room_uninstall))
             .route("/rooms/{room}/apps/{app}/state", get(room_state))
             .route("/rooms/{room}/apps/{app}/action", post(room_action))
             .route("/rooms/{room}/apps/{app}/frame", get(room_frame))
@@ -210,6 +229,66 @@ pub async fn run(args: WebDemoArgs) -> std::io::Result<()> {
 async fn apps_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let base = state.package_base(&headers);
     respond_json(Ok(json!({ "apps": catalog(&state.packages_dir, &base) })))
+}
+
+/// `GET /rooms/{room}/state` → the managed room domain's `{rev, trees}`
+/// (PT-0008): room metadata plus the installed-app registry at
+/// `apps/{app}` paths. Per-app state stays at
+/// `/rooms/{room}/apps/{app}/state`.
+async fn room_domain_state(State(state): State<AppState>, Path(room): Path<String>) -> Response {
+    respond_json(on_session(state, room, |s| s.room_state()).await)
+}
+
+/// `POST /rooms/{room}/apps` body — install request (PT-0008). `pkg` is
+/// the package base URL recorded in the managed domain; absent, it
+/// defaults to `{public-base}/{app}` like the catalog's `pkg` links.
+#[derive(Debug, Deserialize)]
+struct InstallBody {
+    /// App id: a single path segment, not the reserved `"room"` domain.
+    app: String,
+    /// Package base URL override; informational for clients — guests
+    /// still load from `--packages-dir` keyed by app id (MVP).
+    pkg: Option<String>,
+}
+
+/// `POST /rooms/{room}/apps` → install `app` into the managed room
+/// domain. Host operation, not a guest action: the package is verified
+/// (manifest + sha256, same checks `ensure_guest` runs lazily) so a bad
+/// package fails fast, then the commit broadcasts as
+/// `changes{domain:"room"}` like any other domain delta.
+async fn room_install(
+    State(state): State<AppState>,
+    Path(room): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<InstallBody>,
+) -> Response {
+    let InstallBody { app, pkg } = body;
+    let pkg = pkg.unwrap_or_else(|| format!("{}/{app}", state.package_base(&headers)));
+    let result = on_session(state.clone(), room.clone(), move |s| s.install(&app, &pkg)).await;
+    match result {
+        Ok(m) => {
+            state.broadcast_domain(&room, ROOM_DOMAIN, m.rev, &m.changes);
+            respond_json(Ok(json!({ "rev": m.rev, "changes": m.changes })))
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `DELETE /rooms/{room}/apps/{app}` → uninstall: removes the registry
+/// path, drops the guest instances and the app domain (state loss —
+/// PT-0008 MVP). Broadcasts the managed-domain delete like install.
+async fn room_uninstall(
+    State(state): State<AppState>,
+    Path((room, app)): Path<(String, String)>,
+) -> Response {
+    let result = on_session(state.clone(), room.clone(), move |s| s.uninstall(&app)).await;
+    match result {
+        Ok(u) => {
+            state.broadcast_domain(&room, ROOM_DOMAIN, u.rev, &u.changes);
+            respond_json(Ok(json!({ "rev": u.rev, "changes": u.changes })))
+        }
+        Err(err) => err.into_response(),
+    }
 }
 
 async fn room_state(
@@ -345,6 +424,16 @@ impl RoomSession {
         self.now
     }
 
+    /// `GET /rooms/{room}/state` → the managed room domain's `{rev, trees}`
+    /// (PT-0008): room metadata plus the installed-app registry.
+    fn room_state(&self) -> Result<Value, (StatusCode, String)> {
+        let domain = self.room.room_domain();
+        Ok(json!({
+            "rev": domain.rev,
+            "trees": domain.trees,
+        }))
+    }
+
     /// `GET .../state` → `{rev, trees}`.
     fn state(&self, app: &str) -> Result<Value, (StatusCode, String)> {
         let Some(state) = self.room.app(app) else {
@@ -354,6 +443,70 @@ impl RoomSession {
             "rev": state.rev,
             "trees": state.trees,
         }))
+    }
+
+    /// `POST /rooms/{room}/apps` → verify the package eagerly (fail fast
+    /// on a bad one), then commit the install into the managed domain
+    /// (PT-0008). Returns the managed commit for the caller to broadcast.
+    fn install(&mut self, app: &str, pkg: &str) -> Result<Managed, (StatusCode, String)> {
+        // Reject bad and reserved ids before touching the filesystem;
+        // `room_core` re-checks the reserved id as a backstop.
+        if !valid_app_id(app) || app == ROOM_DOMAIN {
+            return Err((StatusCode::BAD_REQUEST, format!("bad app id `{app}`")));
+        }
+        self.verify_package(app)?;
+        self.room.install(app, pkg).map_err(|e| match e {
+            RoomError::ReservedApp(_) => (StatusCode::BAD_REQUEST, e.to_string()),
+            other => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("install: {other}"),
+            ),
+        })
+    }
+
+    /// `DELETE /rooms/{room}/apps/{app}` → remove the registry record and
+    /// destroy the guest domain plus its live guest instances (PT-0008
+    /// MVP: uninstall loses state). Returns the managed commit.
+    fn uninstall(&mut self, app: &str) -> Result<Uninstall, (StatusCode, String)> {
+        if !valid_app_id(app) {
+            return Err((StatusCode::BAD_REQUEST, format!("bad app id `{app}`")));
+        }
+        let u = self.room.uninstall(app);
+        // Drop both guest kinds unconditionally: `remove` on an absent
+        // key is a no-op and this also clears guests orphaned by an
+        // earlier inconsistent state.
+        self.guests.remove(app);
+        self.guests.remove(&ui_key(app));
+        Ok(u)
+    }
+
+    /// Eager package check for install (PT-0008): parses the manifest and
+    /// verifies the sha256 of the wasm files the guests will load —
+    /// `server.wasm` always, `ui/ui.wasm` when present or declared — the
+    /// same checks [`RoomSession::ensure_guest`] runs lazily, so a broken
+    /// package fails before it reaches the managed domain.
+    fn verify_package(&self, app: &str) -> Result<(), (StatusCode, String)> {
+        let dir = self.app_dir(app)?;
+        let err = |m: String| (StatusCode::BAD_GATEWAY, format!("package: {m}"));
+        let manifest: Manifest = serde_json::from_slice(
+            &std::fs::read(dir.join("manifest.json"))
+                .map_err(|e| (StatusCode::NOT_FOUND, format!("package manifest: {e}")))?,
+        )
+        .map_err(|e| err(format!("manifest: {e}")))?;
+        let server = std::fs::read(dir.join("server.wasm"))
+            .map_err(|e| (StatusCode::NOT_FOUND, format!("package server.wasm: {e}")))?;
+        verify_hash(&manifest, "server.wasm", &server).map_err(err)?;
+        let ui_path = dir.join("ui").join("ui.wasm");
+        match std::fs::read(&ui_path) {
+            Ok(ui) => verify_hash(&manifest, "ui/ui.wasm", &ui).map_err(err)?,
+            // A manifest-declared but missing ui.wasm is a broken package;
+            // neither declared nor present means a server-only app.
+            Err(e) if manifest.files.contains_key("ui/ui.wasm") => {
+                return Err((StatusCode::NOT_FOUND, format!("package ui/ui.wasm: {e}")));
+            }
+            Err(_) => {}
+        }
+        Ok(())
     }
 
     /// Runs `req` through `app`'s server guest: the single code path both
@@ -405,6 +558,14 @@ impl RoomSession {
     /// sha256 against the manifest, instantiates on wasmtime and restores
     /// committed state. Mirrors the DO's `ensure_guest`.
     fn ensure_guest(&mut self, app: &str, ui: bool) -> Result<(), (StatusCode, String)> {
+        // PT-0008: `room` is the managed domain's sync id — a guest domain
+        // under it would fold into the wrong client mirror.
+        if app == ROOM_DOMAIN {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("app id `{app}` is reserved for the room domain"),
+            ));
+        }
         let key = if ui { ui_key(app) } else { app.to_string() };
         if self.guests.contains_key(&key) {
             return Ok(());
@@ -442,15 +603,19 @@ impl RoomSession {
     /// `<packages_dir>/<app>`; accepts only a single normal path component
     /// so `..` cannot escape the package root.
     fn app_dir(&self, app: &str) -> Result<PathBuf, (StatusCode, String)> {
-        let path = FsPath::new(app);
-        let single = path.components().count() == 1
-            && matches!(path.components().next(), Some(Component::Normal(_)));
-        if single {
+        if valid_app_id(app) {
             Ok(self.packages_dir.join(app))
         } else {
             Err((StatusCode::BAD_REQUEST, format!("bad app id `{app}`")))
         }
     }
+}
+
+/// `app` must be a single normal path component — one directory name
+/// under the package root, so `..` and nested paths cannot escape it.
+fn valid_app_id(app: &str) -> bool {
+    let path = FsPath::new(app);
+    path.components().count() == 1 && matches!(path.components().next(), Some(Component::Normal(_)))
 }
 
 /// A completed dispatch, shared by the HTTP and WebSocket callers so both
@@ -497,17 +662,29 @@ impl AppState {
     /// nothing — HTTP and WS dispatches are covered alike.
     fn broadcast_changes(&self, room: &str, app: &str, d: &Dispatched) {
         if let RunOutput::Ok { changes } = &d.output {
-            self.broadcast(
-                room,
-                json!({
-                    "type": "changes",
-                    "app": app,
-                    "rev": d.rev,
-                    "changes": changes,
-                })
-                .to_string(),
-            );
+            self.broadcast_domain(room, app, d.rev, changes);
         }
+    }
+
+    /// Broadcasts one domain's commit as a `changes` frame (PT-0008):
+    /// `domain` tags the sync domain the delta belongs to — the app id
+    /// for guest domains, [`ROOM_DOMAIN`] for the managed domain.
+    /// `app` repeats the same value for pre-PT-0008 clients and is
+    /// deprecated; it is removed once clients read `domain`.
+    fn broadcast_domain(&self, room: &str, domain: &str, rev: u64, changes: &[Change]) {
+        self.broadcast(
+            room,
+            json!({
+                "type": "changes",
+                "domain": domain,
+                // Deprecated pre-PT-0008 field: identical to `domain`,
+                // kept so current clients keep working until they migrate.
+                "app": domain,
+                "rev": rev,
+                "changes": changes,
+            })
+            .to_string(),
+        );
     }
 
     /// Registers a new WS connection in `room`'s roster and returns its
@@ -623,10 +800,19 @@ async fn ws_session(socket: WebSocket, state: AppState, room: String, base: Stri
         client_id,
         name: None,
     };
+    // PT-0008: the managed room domain's rev at connect, so a client
+    // holding that rev can skip the `GET /rooms/{room}/state` refetch.
+    // A session failure degrades to 0 — the client fetches state anyway.
+    let room_rev = on_session(state.clone(), room.clone(), |s| {
+        Ok(s.room.room_domain().rev)
+    })
+    .await
+    .unwrap_or(0);
     let hello = json!({
         "type": "hello",
         "room": room,
         "client_id": identity.client_id,
+        "room_rev": room_rev,
         "apps": catalog(&state.packages_dir, &base),
     });
     // Roster snapshot for the joiner, then the `join` broadcast queued
@@ -974,6 +1160,8 @@ fn verify_hash(manifest: &Manifest, rel: &str, bytes: &[u8]) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proto::ChangeOp;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// PT-0009: `ctx.now` is server room time in ms — wall-clock scale,
     /// never going back within the room.
@@ -986,5 +1174,151 @@ mod tests {
         // (e.g. the `now: 1` fixtures guests see in tests) fails here.
         assert!(first > 1_000_000_000_000, "now={first}");
         assert!(second >= first, "{second} < {first}");
+    }
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// A fresh temp dir standing in for `--packages-dir`; removed by the
+    /// caller (no tempfile dep in this crate).
+    fn temp_packages() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "web-demo-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Writes `<dir>/<app>/{manifest.json,server.wasm,ui/ui.wasm}` with
+    /// real sha256 entries; `corrupt` declares a wrong server.wasm hash.
+    fn write_package(dir: &FsPath, app: &str, corrupt: bool) {
+        let pkg = dir.join(app);
+        std::fs::create_dir_all(pkg.join("ui")).unwrap();
+        let server = b"fake-server-wasm";
+        let ui = b"fake-ui-wasm";
+        std::fs::write(pkg.join("server.wasm"), server).unwrap();
+        std::fs::write(pkg.join("ui").join("ui.wasm"), ui).unwrap();
+        let manifest = json!({
+            "id": app,
+            "abi": "wasm-app-server/1",
+            "version": 1,
+            "files": {
+                "server.wasm": sha256_hex(if corrupt { b"other" } else { server }),
+                "ui/ui.wasm": sha256_hex(ui),
+            },
+        });
+        std::fs::write(
+            pkg.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// PT-0008: install verifies the package then commits `apps/{app}`
+    /// into the managed domain; reinstalling the same pkg is a no-op.
+    #[test]
+    fn install_commits_to_room_domain() {
+        let dir = temp_packages();
+        write_package(&dir, "counter", false);
+        let mut s = RoomSession::new(dir.clone());
+        let m = s.install("counter", "http://x/counter").unwrap();
+        assert_eq!(m.rev, 1);
+        assert_eq!(m.changes.len(), 1);
+        assert_eq!(m.changes[0].path, "apps/counter");
+        let state = s.room_state().unwrap();
+        assert_eq!(state["rev"], json!(1));
+        assert_eq!(state["trees"]["apps/counter"], json!("http://x/counter"));
+        // Guest domain created empty at install (PT-0008).
+        assert_eq!(s.state("counter").unwrap()["rev"], json!(0));
+        let again = s.install("counter", "http://x/counter").unwrap();
+        assert!(again.changes.is_empty());
+        assert_eq!(again.rev, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// PT-0008: install fails fast on missing, corrupt or invalid
+    /// packages and on the reserved domain id — nothing reaches the
+    /// managed domain.
+    #[test]
+    fn install_rejects_bad_packages() {
+        let dir = temp_packages();
+        let mut s = RoomSession::new(dir.clone());
+        for (app, want) in [
+            ("ghost", StatusCode::NOT_FOUND),
+            ("../escape", StatusCode::BAD_REQUEST),
+            (ROOM_DOMAIN, StatusCode::BAD_REQUEST),
+        ] {
+            let err = s.install(app, "http://x/pkg").unwrap_err();
+            assert_eq!(err.0, want, "app `{app}`");
+        }
+        write_package(&dir, "broken", true);
+        let err = s.install("broken", "http://x/broken").unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+        assert_eq!(s.room_state().unwrap()["rev"], json!(0));
+        assert!(s.room.app("broken").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// PT-0008: uninstall removes the registry path (one managed commit)
+    /// and destroys the app domain; guests are dropped with it.
+    #[test]
+    fn uninstall_drops_record_and_domain() {
+        let dir = temp_packages();
+        write_package(&dir, "counter", false);
+        let mut s = RoomSession::new(dir.clone());
+        s.install("counter", "http://x/counter").unwrap();
+        let u = s.uninstall("counter").unwrap();
+        assert_eq!(u.rev, 2);
+        assert_eq!(u.changes.len(), 1);
+        assert_eq!(u.changes[0].op, ChangeOp::Delete);
+        assert!(u.dropped_app);
+        assert_eq!(s.room_state().unwrap()["rev"], json!(2));
+        assert!(
+            s.room_state().unwrap()["trees"]
+                .get("apps/counter")
+                .is_none()
+        );
+        assert!(s.room.app("counter").is_none());
+        // Per-app state endpoint reports the domain as gone.
+        assert_eq!(s.state("counter").unwrap_err().0, StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// PT-0008: the `changes` frame carries `domain` (the sync-domain
+    /// tag) plus the deprecated `app` field with the same value, so
+    /// pre-PT-0008 clients keep working.
+    #[test]
+    fn changes_frame_carries_domain_and_legacy_app() {
+        let state = AppState {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            broadcasters: Arc::new(Mutex::new(HashMap::new())),
+            presence: Arc::new(Mutex::new(HashMap::new())),
+            packages_dir: PathBuf::new(),
+            public_url: None,
+        };
+        let mut rx = state.subscribe("r");
+        state.broadcast_domain(
+            "r",
+            ROOM_DOMAIN,
+            7,
+            &[Change {
+                path: "apps/counter".into(),
+                op: ChangeOp::Delete,
+            }],
+        );
+        let frame: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["type"], json!("changes"));
+        assert_eq!(frame["domain"], json!("room"));
+        assert_eq!(frame["app"], json!("room"));
+        assert_eq!(frame["rev"], json!(7));
+        assert_eq!(frame["changes"][0]["path"], json!("apps/counter"));
     }
 }

@@ -27,6 +27,10 @@ guests → apps → bins); `brickie check` reports 0 errors.
 The `room` worker and `web-demo` mirror the same API:
 
 - `GET  /health`
+- `GET  /apps` (web-demo only) → package catalog
+- `GET  /rooms/{room}/state` → managed room domain `{rev, trees}` (PT-0008)
+- `POST /rooms/{room}/apps` body `{"app","pkg"?}` → install into the managed domain
+- `DELETE /rooms/{room}/apps/{app}` → uninstall (drops app state)
 - `GET  /rooms/{room}/apps/{app}/state` → `{rev, trees}`
 - `POST /rooms/{room}/apps/{app}/action` (RunRequest JSON) → output + `rev`
 - `GET  /rooms/{room}/apps/{app}/frame?user=&now=` → Scene JSON
