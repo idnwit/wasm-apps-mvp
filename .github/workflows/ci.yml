@@ -32,11 +32,11 @@ jobs:
       - name: Pack counter app
         run: cargo run -p pack -- --app counter --out dist
       - name: Build room worker
-        run: cd crates/room && worker-build --release
+        run: cd crates/apps/room && worker-build --release
       - name: Start package server + room worker
         run: |
           (python3 -m http.server 8124 --bind 127.0.0.1 -d dist > /tmp/static.log 2>&1 &)
-          (cd crates/room && npx -y wrangler@4 dev --port 8787 --ip 127.0.0.1 > /tmp/wrangler.log 2>&1 &)
+          (cd crates/apps/room && npx -y wrangler@4 dev --port 8787 --ip 127.0.0.1 > /tmp/wrangler.log 2>&1 &)
           ok=""
           for i in $(seq 1 90); do
             if curl -s -o /dev/null http://localhost:8787/; then ok=1; break; fi

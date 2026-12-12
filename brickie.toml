@@ -88,7 +88,7 @@ desc = "Composition roots: pick adapters, wire, expose run"
 
 [[brick]]
 name = "pack"
-members = ["path:crates/pack/src/lib.rs"]
+members = ["path:crates/apps/pack/src/lib.rs"]
 group = "apps"
 desc = "Builds guest crates into verified packages"
 
@@ -100,9 +100,15 @@ desc = "Worker + Durable Object room: fetches packages, runs guests on wasmi"
 
 [[brick]]
 name = "shell"
-members = ["path:crates/shell/src/lib.rs"]
+members = ["path:crates/apps/shell/src/lib.rs"]
 group = "apps"
 desc = "Desktop session: loads a package, renders scenes, posts actions"
+
+[[brick]]
+name = "web-demo"
+members = ["path:crates/apps/web-demo/src/lib.rs"]
+group = "apps"
+desc = "Native axum room server + static package host (local room worker)"
 
 # ---- bins ----
 
@@ -113,21 +119,24 @@ desc = "Executables that boot the process and call an app; nothing else"
 
 [[brick]]
 name = "pack-bin"
-members = ["path:crates/pack/src/main.rs"]
+members = ["path:crates/apps/pack/src/main.rs"]
 group = "bins"
 desc = "Boots the pack CLI"
 
 [[brick]]
 name = "shell-bin"
-members = ["path:crates/shell/src/main.rs"]
+members = ["path:crates/apps/shell/src/main.rs"]
 group = "bins"
 desc = "Boots the GPUI shell"
 
 [[brick]]
-name = "ios-demo"
-members = ["ios-demo"]
-desc = "iOS demo: renders a proto::Scene counter through ui-gpui"
-group = "apps"
+name = "web-demo-bin"
+members = ["path:crates/apps/web-demo/src/main.rs"]
+group = "bins"
+desc = "Boots the web-demo server"
+
+# Platform proof apps (mobile/android-demo, mobile/ios-demo) are standalone
+# workspaces outside crates/ and intentionally unmodeled, like android-demo.
 
 # ---- rules ----
 

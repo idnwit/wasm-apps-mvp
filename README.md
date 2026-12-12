@@ -1,0 +1,108 @@
+# wasm-apps-mvp
+
+MVP of a wasm app-extension model: apps are wasm packages (`server.wasm`
+guest logic + `ui/ui.wasm` + `manifest.json` with sha256 hashes), loaded
+by URL, run on multiple wasm runtimes (wasmtime / wasmi), and rendered
+through a GPUI scene contract. HTTP request/response only — no sync
+protocol yet.
+
+## Layout
+
+| Path | Role |
+| --- | --- |
+| `crates/kits/` | `proto`, `app-abi`, `app-host`, `room-core` — wire types, guest ABI, `WasmRuntime` port, committed room state (all sans-I/O) |
+| `crates/adapters/` | `host-wasmtime`, `host-wasmi`, `ui-gpui` — wasmtime native, wasmi interpreter, Scene→GPUI renderer |
+| `crates/guests/` | `counter-server`, `counter-ui` — the demo wasm apps (build to wasm32) |
+| `crates/apps/` | `pack` (CLI packager), `room` (CF Worker + Durable Object), `shell` (GPUI desktop), `web-demo` (native axum room + package host) |
+| `mobile/` | `ios-demo`, `android-demo` — standalone GPUI iOS/Android proofs |
+| `web/cloudflare-durableobject/` | local CF-path demo: `demo.sh` + [README](web/cloudflare-durableobject/README.md) |
+| `scripts/` | `e2e-room.sh`, `package-ios-app.sh`, `package-android-apk.sh`, `android-evidence.sh` |
+| `.github/workflows/` | `ci.yml` (Linux), `ios.yml` (sim build+run+screenshot), `android.yml` (APK+emulator render) |
+
+`brickie.toml` enforces the onion architecture (kits → adapters →
+guests → apps → bins); `brickie check` reports 0 errors.
+
+## HTTP API
+
+The `room` worker and `web-demo` mirror the same API:
+
+- `GET  /health`
+- `GET  /rooms/{room}/apps/{app}/state` → `{rev, trees}`
+- `POST /rooms/{room}/apps/{app}/action` (RunRequest JSON) → output + `rev`
+- `GET  /rooms/{room}/apps/{app}/frame?user=&now=` → Scene JSON
+
+## Status
+
+**Done**
+
+- Full native loop verified: `pack` → package → `web-demo`/`shell` →
+  action → frame (curl e2e + `shell --headless`)
+- Full Cloudflare loop verified locally: `web/cloudflare-durableobject/demo.sh`
+  → wrangler dev + workerd + RoomDO + wasmi + package-by-URL + headless
+  shell ("Count: 3" → "Count: 4")
+- iOS: CI builds the .app, boots the simulator, installs, launches and
+  screenshots — green (`ios.yml`)
+- Android: `cargo ndk` → signed APK → emulator install/launch/render —
+  green; real pixels verified (blue buttons + text) (`android.yml`)
+- Android runs without a git fork: deps on
+  `theoparis/gpui@theoparis/android` (upstream main + unmerged PR
+  zed-industries/gpui#330) + vendored `gpui_renderer_wgpu` carrying the
+  GL-only patch
+- `brickie check` clean; workspace fmt / clippy / test / wasm32 build all
+  pass
+
+**Not done (MVP gaps)**
+
+- WebSocket/sync protocol — HTTP request/response only, sequential
+- Browser client — `gpui_platform_web` exists upstream but no web shell
+  is wired yet
+- wasm guest execution on mobile — the mobile proofs render the scene UI
+  only; guests do not run there yet
+- GPUI `input` scene nodes are read-only (no text editing)
+- Fuel/memory limits on guests not tuned
+- `web-demo` state is in-memory only (no persistence, unlike DO storage)
+
+**Cannot do / blocked**
+
+- `WebAssembly.instantiate` at runtime inside workerd is forbidden; the
+  compat flags `request_time_webassembly_compilation` /
+  `webassembly_dynamic_compilation` were closed unmerged (verified). The
+  DO path interprets guests with wasmi instead.
+- The Android backend is not upstream — it depends on unmerged draft PR
+  zed-industries/gpui#330; if it stalls, the options are vendoring
+  `gpui_platform_android` too or writing a platform crate.
+- Android Vulkan path is broken (surface conflict → black screen); GL is
+  forced via the vendored patch — verified on the emulator, real-device
+  Vulkan untested.
+- iOS/Android builds need macOS runners / Android SDK — no pure-Linux
+  cross path for iOS (`gpui_platform_apple` build.rs needs `xcrun metal`).
+
+## Run
+
+```bash
+# 1. Build and verify the counter package -> dist/counter/
+cargo run -p pack -- --app counter --out dist
+
+# 2. Native room server + static package host (wasmtime guests,
+#    in-memory state) on http://127.0.0.1:8080
+cargo run -p web-demo -- --packages-dir dist
+
+# 3. Smoke the room API
+curl localhost:8080/health
+scripts/e2e-room.sh http://localhost:8080   # action -> state -> denied action -> frame
+
+# 4. Headless shell: load the package by URL, run one action/frame cycle
+cargo run -p shell -- --headless \
+  --room http://localhost:8080 --room-name main \
+  --app counter --pkg http://localhost:8080/counter --user ann
+
+# 5. Or open the GPUI window (same flags, drop --headless)
+cargo run -p shell -- --room http://localhost:8080 --room-name main \
+  --app counter --pkg http://localhost:8080/counter --user ann
+```
+
+Full Cloudflare path (needs `worker-build` + `npx wrangler@4`):
+
+```bash
+web/cloudflare-durableobject/demo.sh
+```

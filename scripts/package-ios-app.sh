@@ -14,6 +14,6 @@ app_dir="$out_dir/IOSDemo.app"
 
 mkdir -p "$app_dir"
 cp "$binary" "$app_dir/IOSDemo"
-cp "$repo_root/crates/ios-demo/Info.plist" "$app_dir/Info.plist"
+cp "$repo_root/mobile/ios-demo/Info.plist" "$app_dir/Info.plist"
 codesign --force --sign - "$app_dir"
 echo "packaged: $app_dir"

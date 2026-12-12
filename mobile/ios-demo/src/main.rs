@@ -9,11 +9,12 @@
 //!
 //! ```sh
 //! rustup target add aarch64-apple-ios-sim
-//! cargo build -p ios-demo --target aarch64-apple-ios-sim
+//! cd mobile/ios-demo   # standalone workspace, like mobile/android-demo
+//! cargo build --target aarch64-apple-ios-sim
 //! ```
 //!
-//! then package the binary as `IOSDemo.app` with the `Info.plist` in
-//! `assets/` (see `scripts/package-ios-app.sh`).
+//! then package the binary as `IOSDemo.app` with the `Info.plist` next to
+//! `Cargo.toml` (see `scripts/package-ios-app.sh`).
 
 #[cfg(target_os = "ios")]
 use gpui::{WindowOptions, prelude::*};

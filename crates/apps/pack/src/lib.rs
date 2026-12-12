@@ -93,11 +93,11 @@ pub fn run(args: &PackArgs) -> Result<Manifest, PackError> {
     Ok(manifest)
 }
 
-/// `<root>` is two levels above this crate (`crates/pack` -> workspace root).
+/// `<root>` is three levels above this crate (`crates/apps/pack` -> workspace root).
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
-        .nth(2)
+        .nth(3)
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
 }

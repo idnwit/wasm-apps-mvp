@@ -1,4 +1,0 @@
-name = "wasm-spike"
-main = "index.js"
-compatibility_date = "2026-12-01"
-compatibility_flags = ["request_time_webassembly_compilation"]

@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "ios-demo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "Apache-2.0"
+publish = false
+description = "Minimal GPUI-on-iOS proof: renders the proto::Scene counter app through ui-gpui."
+
+[[bin]]
+name = "ios-demo"
+path = "src/main.rs"
+
+# Unlike android-demo, the iOS backend ships in crates.io gpui, so no
+# [patch] section is needed. Standalone workspace because this is a platform
+# proof, not a workspace brick (same treatment as mobile/android-demo).
+[target.'cfg(target_os = "ios")'.dependencies]
+gpui = "0.3"
+gpui_platform = "0.3"
+ui-gpui = { path = "../../crates/adapters/ui-gpui" }
+proto = { path = "../../crates/kits/proto" }
+serde_json = "1"

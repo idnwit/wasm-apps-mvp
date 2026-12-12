@@ -4,9 +4,9 @@ on:
   push:
     branches: [master, main]
     paths:
-      - "crates/ios-demo/**"
-      - "crates/ui-gpui/**"
-      - "crates/proto/**"
+      - "mobile/ios-demo/**"
+      - "crates/adapters/ui-gpui/**"
+      - "crates/kits/proto/**"
       - "scripts/package-ios-app.sh"
       - ".github/workflows/ios.yml"
   workflow_dispatch:
@@ -22,9 +22,11 @@ jobs:
       - name: Build ios-demo for simulator
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "15.0"
-        run: cargo build -p ios-demo --target aarch64-apple-ios-sim
+        run: |
+          cd mobile/ios-demo
+          cargo build --target aarch64-apple-ios-sim
       - name: Package IOSDemo.app
-        run: ./scripts/package-ios-app.sh target/aarch64-apple-ios-sim/debug/ios-demo target/ios-app
+        run: ./scripts/package-ios-app.sh mobile/ios-demo/target/aarch64-apple-ios-sim/debug/ios-demo target/ios-app
       - name: Boot simulator, install, launch, screenshot
         run: |
           set -e

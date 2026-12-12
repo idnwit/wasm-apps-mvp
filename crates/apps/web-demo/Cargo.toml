@@ -1,0 +1,28 @@
+[package]
+name = "web-demo"
+description = "Native axum room server + static package host: the local-dev counterpart of the Cloudflare room worker."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "web-demo"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+app-host.workspace = true
+axum.workspace = true
+clap.workspace = true
+host-wasmtime.workspace = true
+proto.workspace = true
+room-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tower-http.workspace = true

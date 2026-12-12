@@ -5,8 +5,8 @@ on:
     branches: [master, main]
     paths:
       - "mobile/**"
-      - "crates/ui-gpui/**"
-      - "crates/proto/**"
+      - "crates/adapters/ui-gpui/**"
+      - "crates/kits/proto/**"
       - "scripts/package-android-apk.sh"
       - "scripts/android-evidence.sh"
       - ".github/workflows/android.yml"
