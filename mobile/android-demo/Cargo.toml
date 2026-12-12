@@ -13,33 +13,35 @@ path = "src/lib.rs"
 crate-type = ["cdylib"]
 
 # GPUI's Android backend exists only on the upstream draft PR
-# zed-industries/gpui#330 (theoparis/android). The crates below pin that
-# branch; `ui-gpui`'s crates.io `gpui` dep is redirected to the same source
-# via [patch] so there is exactly one gpui in the tree.
+# zed-industries/gpui#330 (theoparis/android). The crates below pin our fork
+# idnwit/gpui@android-gl-backend — theoparis/android plus a GL-only wgpu
+# backend fix for Android (Vulkan surface claim blocks the GL fallback).
+# `ui-gpui`'s crates.io `gpui` dep is redirected to the same source via
+# [patch] so there is exactly one gpui in the tree.
 [dependencies]
-gpui = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_platform = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_platform_android = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_platform = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_platform_android = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
 ui-gpui = { path = "../../crates/ui-gpui" }
 proto = { path = "../../crates/proto" }
 serde_json = "1"
 
 [patch.crates-io]
-gpui = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui-macros = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_derive_refineable = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_http_client = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_platform = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_platform_apple = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_platform_ios = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_platform_linux = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_platform_macos = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_platform_web = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_platform_windows = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_refineable = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_renderer_d3d11 = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_renderer_wgpu = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_scheduler = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_shared_string = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_sum_tree = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
-gpui_util = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui-macros = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_derive_refineable = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_http_client = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_platform = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_platform_apple = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_platform_ios = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_platform_linux = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_platform_macos = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_platform_web = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_platform_windows = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_refineable = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_renderer_d3d11 = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_renderer_wgpu = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_scheduler = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_shared_string = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_sum_tree = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui_util = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }

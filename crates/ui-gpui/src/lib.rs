@@ -83,6 +83,7 @@ fn node_element(node: &Node, handler: &ActionHandler, next_id: &mut usize) -> An
         Node::Text { text } => div()
             .id(id)
             .text_sm()
+            .text_color(rgb(0xf0f0f0))
             .child(text.clone())
             .into_any_element(),
         Node::Button { label, action } => {
@@ -104,6 +105,7 @@ fn node_element(node: &Node, handler: &ActionHandler, next_id: &mut usize) -> An
         Node::Input { label, value, .. } => div()
             .id(id)
             .text_sm()
+            .text_color(rgb(0xf0f0f0))
             .child(format!("{label}: {value}"))
             .into_any_element(),
     }
