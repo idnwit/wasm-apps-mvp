@@ -16,6 +16,23 @@
 //! - `GET  /rooms/{room}/apps/{app}/state`       → `{rev, trees}`
 //! - `POST /rooms/{room}/apps/{app}/action`      body [`RunRequest`] → output + `rev`
 //! - `GET  /rooms/{room}/apps/{app}/frame?user=&now=` → [`Scene`] JSON bytes
+//! - `GET  /rooms/{room}/ws`                     → WebSocket delta-sync (below)
+//!
+//! # WebSocket delta-sync (`/rooms/{room}/ws`)
+//!
+//! On connect the server sends
+//! `{"type":"hello","room":..,"apps":[{"id":..,"pkg":..}]}` where `apps`
+//! is the package catalog scanned fresh from `--packages-dir` (every
+//! subdirectory with a `manifest.json`, sorted by `id`; `pkg` is
+//! `{public-base}/{id}`). Client text frames are
+//! `{"type":"action","app":..,"req":<RunRequest>}`. A successful dispatch
+//! — over WS *or* HTTP `/action` — broadcasts
+//! `{"type":"changes","app":..,"rev":..,"changes":[<Change>]}` to every
+//! subscriber of the room and answers the sender
+//! `{"type":"action_result","app":..,"ok":true,"rev":..,"output":..}` or
+//! `{"type":"action_result","app":..,"ok":false,"error":..}`.
+//! Non-action frames get `{"type":"error","error":..}`. Lagged
+//! subscribers simply resync via `/state`; there is no presence channel.
 //!
 //! # Differences from the Durable Object (MVP)
 //!
@@ -38,20 +55,25 @@
 use app_host::{Limits, WasmInstance, WasmRuntime};
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
-    http::{StatusCode, header},
+    extract::{
+        Path, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use proto::{Manifest, RunRequest};
+use futures_util::{SinkExt, StreamExt, stream::SplitSink};
+use proto::{Manifest, RunOutput, RunRequest};
 use room_core::Room;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 
@@ -65,15 +87,25 @@ pub struct WebDemoArgs {
     pub packages_dir: PathBuf,
     /// Serve only the static package host; no `/rooms/...` API.
     pub static_only: bool,
+    /// Explicit public base URL for WS `hello` package links
+    /// (e.g. `http://localhost:8099`). `None` derives `http://{Host}`
+    /// from each upgrade request.
+    pub public_url: Option<String>,
 }
 
-/// Shared server state: lazily created per-room sessions plus the package
-/// root. One [`std::sync::Mutex`] serializes all guest calls, mirroring
-/// the DO's single-threaded fetch handling.
+/// Shared server state: lazily created per-room sessions, per-room
+/// WebSocket broadcast senders and the package root. One
+/// [`std::sync::Mutex`] serializes all guest calls, mirroring the DO's
+/// single-threaded fetch handling.
 #[derive(Clone)]
 struct AppState {
     sessions: Arc<Mutex<HashMap<String, RoomSession>>>,
+    /// Room name → `changes` fan-out. Senders live for the process so a
+    /// room's channel survives between subscribers; messages sent with
+    /// zero subscribers are dropped (late joiners resync via `/state`).
+    broadcasters: Arc<Mutex<HashMap<String, broadcast::Sender<String>>>>,
     packages_dir: PathBuf,
+    public_url: Option<String>,
 }
 
 /// One room: committed [`Room`] state plus live server/UI guest
@@ -89,7 +121,9 @@ struct RoomSession {
 pub async fn run(args: WebDemoArgs) -> std::io::Result<()> {
     let state = AppState {
         sessions: Arc::new(Mutex::new(HashMap::new())),
+        broadcasters: Arc::new(Mutex::new(HashMap::new())),
         packages_dir: args.packages_dir.clone(),
+        public_url: args.public_url.clone(),
     };
     let mut app: Router<AppState> = Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -98,7 +132,8 @@ pub async fn run(args: WebDemoArgs) -> std::io::Result<()> {
         app = app
             .route("/rooms/{room}/apps/{app}/state", get(room_state))
             .route("/rooms/{room}/apps/{app}/action", post(room_action))
-            .route("/rooms/{room}/apps/{app}/frame", get(room_frame));
+            .route("/rooms/{room}/apps/{app}/frame", get(room_frame))
+            .route("/rooms/{room}/ws", get(room_ws));
     }
     // Demo-permissive CORS: the ui-demo page is served from a different
     // origin (e.g. a python http.server) and must reach the room API.
@@ -121,7 +156,19 @@ async fn room_action(
     Path((room, app)): Path<(String, String)>,
     Json(req): Json<RunRequest>,
 ) -> Response {
-    respond_json(on_session(state, room, move |s| s.action(&app, req)).await)
+    let session_app = app.clone();
+    let result = on_session(state.clone(), room.clone(), move |s| {
+        s.dispatch(&session_app, req)
+    })
+    .await;
+    match result {
+        Ok(d) => {
+            // HTTP commits fan out to WS watchers exactly like WS ones.
+            state.broadcast_changes(&room, &app, &d);
+            respond_json(action_response(&d))
+        }
+        Err(err) => err.into_response(),
+    }
 }
 
 /// `frame` query: `user` (viewer identity) and `now` (room time, ms).
@@ -200,8 +247,9 @@ impl RoomSession {
         }))
     }
 
-    /// `POST .../action` → guest output plus the committed `rev`.
-    fn action(&mut self, app: &str, req: RunRequest) -> Result<Value, (StatusCode, String)> {
+    /// Runs `req` through `app`'s server guest: the single code path both
+    /// `POST .../action` and the `/ws` action message share.
+    fn dispatch(&mut self, app: &str, req: RunRequest) -> Result<Dispatched, (StatusCode, String)> {
         self.ensure_guest(app, false)?;
         let guest = self.guests.get_mut(app).ok_or_else(|| {
             (
@@ -213,10 +261,10 @@ impl RoomSession {
             .room
             .dispatch(app, &mut **guest, req)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("dispatch: {e}")))?;
-        let mut value = serde_json::to_value(&dispatch.output)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode: {e}")))?;
-        value["rev"] = json!(dispatch.rev);
-        Ok(value)
+        Ok(Dispatched {
+            output: dispatch.output,
+            rev: dispatch.rev,
+        })
     }
 
     /// `GET .../frame?user=&now=` → the UI guest's scene bytes.
@@ -294,6 +342,306 @@ impl RoomSession {
             Err((StatusCode::BAD_REQUEST, format!("bad app id `{app}`")))
         }
     }
+}
+
+/// A completed dispatch, shared by the HTTP and WebSocket callers so both
+/// report identical outcomes.
+struct Dispatched {
+    /// What the guest answered ([`RunOutput`]: `ok` carries the committed
+    /// changes, `err` the rejection reason).
+    output: RunOutput,
+    /// Committed revision after this dispatch (unchanged on rejection).
+    rev: u64,
+}
+
+/// The `POST .../action` body: guest output plus the committed `rev` —
+/// the same shape the room worker returns.
+fn action_response(d: &Dispatched) -> Result<Value, (StatusCode, String)> {
+    let mut value = serde_json::to_value(&d.output)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode: {e}")))?;
+    value["rev"] = json!(d.rev);
+    Ok(value)
+}
+
+impl AppState {
+    /// Subscribes `room`'s `changes` channel, creating it on first use.
+    /// A poisoned mutex still yields usable senders, so recover the guard.
+    fn subscribe(&self, room: &str) -> broadcast::Receiver<String> {
+        let mut map = self.broadcasters.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(room.to_string())
+            .or_insert_with(|| broadcast::channel(BROADCAST_CAPACITY).0)
+            .subscribe()
+    }
+
+    /// Queues one already-encoded frame for every `room` subscriber.
+    /// Best-effort: no subscribers or a lagging queue just drops it —
+    /// clients resync via `/state`.
+    fn broadcast(&self, room: &str, frame: String) {
+        let map = self.broadcasters.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = map.get(room) {
+            let _ = tx.send(frame);
+        }
+    }
+
+    /// Broadcasts the `changes` frame for a successful dispatch. Rejected
+    /// actions (`RunOutput::Err`) committed nothing, so they fan out
+    /// nothing — HTTP and WS dispatches are covered alike.
+    fn broadcast_changes(&self, room: &str, app: &str, d: &Dispatched) {
+        if let RunOutput::Ok { changes } = &d.output {
+            self.broadcast(
+                room,
+                json!({
+                    "type": "changes",
+                    "app": app,
+                    "rev": d.rev,
+                    "changes": changes,
+                })
+                .to_string(),
+            );
+        }
+    }
+
+    /// The package-host base for `hello` `pkg` links: `--public-url` when
+    /// given, else `http://{Host}` of the upgrade request.
+    fn package_base(&self, headers: &HeaderMap) -> String {
+        if let Some(url) = &self.public_url {
+            return url.trim_end_matches('/').to_string();
+        }
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("localhost");
+        format!("http://{host}")
+    }
+}
+
+/// `GET /rooms/{room}/ws` → WebSocket upgrade. The room name comes from
+/// the path; the session is created lazily on the first action exactly
+/// like the HTTP routes.
+async fn room_ws(
+    State(state): State<AppState>,
+    Path(room): Path<String>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let base = state.package_base(&headers);
+    ws.on_upgrade(move |socket| ws_session(socket, state, room, base))
+}
+
+/// The only client→server message in the MVP protocol; serde ignores the
+/// `type` tag checked by the caller.
+#[derive(Debug, Deserialize)]
+struct WsAction {
+    /// App id the action targets.
+    app: String,
+    /// Exactly [`RunRequest`].
+    req: RunRequest,
+}
+
+/// Queued `changes` frames per room before a slow subscriber starts
+/// missing them (it then resyncs via `/state`).
+const BROADCAST_CAPACITY: usize = 256;
+
+/// One `/rooms/{room}/ws` connection: `hello`, then relay client actions
+/// through the shared dispatch path and forward room broadcasts. Client
+/// messages are handled one at a time — guest execution is serialized by
+/// the session mutex anyway, and the socket is never sent on while the
+/// session lock is held.
+async fn ws_session(socket: WebSocket, state: AppState, room: String, base: String) {
+    let mut rx = state.subscribe(&room);
+    let (mut sink, mut stream) = socket.split();
+    let hello = json!({
+        "type": "hello",
+        "room": room,
+        "apps": catalog(&state.packages_dir, &base),
+    });
+    if !send_json(&mut sink, hello).await {
+        return;
+    }
+    loop {
+        // `biased` polls the broadcast queue first: a `changes` frame
+        // queued by the previous action is flushed before the next
+        // client message starts another dispatch.
+        tokio::select! {
+            biased;
+            bcast = rx.recv() => {
+                if !forward_broadcast(bcast, &mut sink).await {
+                    return;
+                }
+            }
+            inbound = stream.next() => {
+                if !handle_inbound(inbound, &state, &room, &mut sink).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Forwards one room broadcast to the socket. `Lagged` receivers drop the
+/// missed frames (the client resyncs via `/state`); `false` means the
+/// socket is gone.
+async fn forward_broadcast(
+    bcast: Result<String, broadcast::error::RecvError>,
+    sink: &mut SplitSink<WebSocket, Message>,
+) -> bool {
+    match bcast {
+        Ok(frame) => sink.send(Message::Text(frame.into())).await.is_ok(),
+        Err(broadcast::error::RecvError::Lagged(_)) => true,
+        Err(broadcast::error::RecvError::Closed) => false,
+    }
+}
+
+/// Handles one inbound WS event; `false` ends the session (close frame,
+/// socket error or stream end). Ping/pong/binary frames carry nothing
+/// for the MVP protocol — axum answers pings itself.
+async fn handle_inbound(
+    event: Option<Result<Message, axum::Error>>,
+    state: &AppState,
+    room: &str,
+    sink: &mut SplitSink<WebSocket, Message>,
+) -> bool {
+    match event {
+        Some(Ok(Message::Text(text))) => handle_client_msg(text.as_str(), state, room, sink).await,
+        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => false,
+        Some(Ok(_)) => true,
+    }
+}
+
+/// One client text frame. Only `{"type":"action","app","req"}` is part
+/// of the protocol: other JSON gets an `error` frame, a malformed action
+/// gets `action_result` `ok:false` when `app` is at least readable.
+async fn handle_client_msg(
+    text: &str,
+    state: &AppState,
+    room: &str,
+    sink: &mut SplitSink<WebSocket, Message>,
+) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return send_json(sink, json!({ "type": "error", "error": "invalid json" })).await;
+    };
+    if value.get("type").and_then(Value::as_str) != Some("action") {
+        return send_json(
+            sink,
+            json!({ "type": "error", "error": "unknown message type" }),
+        )
+        .await;
+    }
+    let action: WsAction = match serde_json::from_value(value.clone()) {
+        Ok(a) => a,
+        Err(e) => return bad_action(sink, &value, e).await,
+    };
+    let WsAction { app, req } = action;
+    // Clone for the 'static closure; `app` stays for the reply frames.
+    let session_app = app.clone();
+    let result = on_session(state.clone(), room.to_string(), move |s| {
+        s.dispatch(&session_app, req)
+    })
+    .await;
+    match result {
+        Ok(d) => {
+            state.broadcast_changes(room, &app, &d);
+            action_result(sink, &app, &d).await
+        }
+        Err((_status, msg)) => {
+            send_json(
+                sink,
+                json!({ "type": "action_result", "app": app, "ok": false, "error": msg }),
+            )
+            .await
+        }
+    }
+}
+
+/// A frame that claimed `type:"action"` but failed to decode: answer
+/// `action_result` `ok:false` when `app` is readable, else `error`.
+async fn bad_action(
+    sink: &mut SplitSink<WebSocket, Message>,
+    value: &Value,
+    err: serde_json::Error,
+) -> bool {
+    let msg = format!("bad action: {err}");
+    match value.get("app").and_then(Value::as_str) {
+        Some(app) => {
+            send_json(
+                sink,
+                json!({ "type": "action_result", "app": app, "ok": false, "error": msg }),
+            )
+            .await
+        }
+        None => send_json(sink, json!({ "type": "error", "error": msg })).await,
+    }
+}
+
+/// Sends the sender-only `action_result` for a finished dispatch:
+/// `ok:true` carries `rev` + the raw [`RunOutput`], `ok:false` the guest's
+/// rejection reason.
+async fn action_result(
+    sink: &mut SplitSink<WebSocket, Message>,
+    app: &str,
+    d: &Dispatched,
+) -> bool {
+    let frame = match &d.output {
+        RunOutput::Ok { .. } => json!({
+            "type": "action_result",
+            "app": app,
+            "ok": true,
+            "rev": d.rev,
+            "output": &d.output,
+        }),
+        RunOutput::Err { error } => json!({
+            "type": "action_result",
+            "app": app,
+            "ok": false,
+            "error": error,
+        }),
+    };
+    send_json(sink, frame).await
+}
+
+/// Sends one JSON text frame; `false` means the socket is gone.
+async fn send_json(sink: &mut SplitSink<WebSocket, Message>, frame: Value) -> bool {
+    sink.send(Message::Text(frame.to_string().into()))
+        .await
+        .is_ok()
+}
+
+/// One `hello` catalog entry: app id plus its package URL.
+#[derive(Debug, Serialize)]
+struct CatalogApp {
+    /// App id from the package manifest.
+    id: String,
+    /// Package base URL + id, e.g. `http://localhost:8099/counter`.
+    pkg: String,
+}
+
+/// Scans `<packages_dir>/<dir>/manifest.json` for the `hello` catalog:
+/// every subdirectory whose manifest parses and has an `id`, sorted by
+/// id. A missing root or unreadable entries yield fewer/no apps — the
+/// catalog must never break the upgrade.
+fn catalog(packages_dir: &FsPath, base: &str) -> Vec<CatalogApp> {
+    #[derive(Deserialize)]
+    struct ManifestId {
+        id: String,
+    }
+    let mut apps = Vec::new();
+    let Ok(entries) = std::fs::read_dir(packages_dir) else {
+        return apps;
+    };
+    for entry in entries.flatten() {
+        let Ok(bytes) = std::fs::read(entry.path().join("manifest.json")) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_slice::<ManifestId>(&bytes) else {
+            continue;
+        };
+        apps.push(CatalogApp {
+            pkg: format!("{base}/{}", manifest.id),
+            id: manifest.id,
+        });
+    }
+    apps.sort_by(|a, b| a.id.cmp(&b.id));
+    apps
 }
 
 fn ui_key(app: &str) -> String {

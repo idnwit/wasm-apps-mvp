@@ -18,6 +18,7 @@ anyhow.workspace = true
 app-host.workspace = true
 axum.workspace = true
 clap.workspace = true
+futures-util.workspace = true
 host-wasmtime.workspace = true
 proto.workspace = true
 room-core.workspace = true

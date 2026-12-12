@@ -27,6 +27,10 @@ struct Args {
     /// Serve only the static package host; no `/rooms/...` room API.
     #[arg(long)]
     static_only: bool,
+    /// Public base URL for WS `hello` package links
+    /// (e.g. `http://localhost:8099`). Default: `http://` + request Host.
+    #[arg(long, env = "WEB_DEMO_PUBLIC")]
+    public_url: Option<String>,
 }
 
 #[tokio::main]
@@ -36,6 +40,7 @@ async fn main() -> anyhow::Result<()> {
         addr: args.addr,
         packages_dir: args.packages_dir,
         static_only: args.static_only,
+        public_url: args.public_url,
     })
     .await?;
     Ok(())

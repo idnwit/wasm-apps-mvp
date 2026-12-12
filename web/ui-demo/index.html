@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<link rel="icon" href="data:,">
 <title>wasm-apps-mvp — dynamic UI wasm proof</title>
 <style>
   :root { color-scheme: dark; }
@@ -16,14 +17,24 @@
   .meta { color: #8b949e; margin: 2px 0; word-break: break-all; }
   .meta b { color: #e6edf3; font-weight: 600; }
   .ok { color: #7ee787; } .bad { color: #ff7b72; }
+  #apps { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  .app-btn {
+    background: #21262d; color: #e6edf3; border: 1px solid #30363d;
+    border-radius: 6px; padding: 4px 14px; font: inherit; cursor: pointer;
+  }
+  .app-btn:hover { background: #30363d; }
+  .app-btn.active { border-color: #7ee787; color: #7ee787; }
+  #apps a { color: #79c0ff; font-size: 12px; text-decoration: none; }
+  #apps a:hover { text-decoration: underline; }
   #scene {
-    margin-top: 20px; padding: 20px;
+    margin-top: 4px; padding: 20px;
     background: #161b22; border: 1px solid #30363d; border-radius: 8px;
     min-height: 120px;
   }
   .col { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
   .row { display: flex; flex-direction: row; gap: 10px; align-items: center; }
   .scene-text { font-size: 18px; }
+  .flash { outline: 2px solid #7ee787; outline-offset: 2px; border-radius: 4px; }
   button {
     background: #21262d; color: #e6edf3; border: 1px solid #30363d;
     border-radius: 6px; padding: 6px 16px; font: inherit; cursor: pointer;
@@ -32,6 +43,11 @@
   input[type=text] {
     background: #0d1117; color: #e6edf3; border: 1px solid #30363d;
     border-radius: 6px; padding: 5px 10px; font: inherit; min-width: 200px;
+  }
+  #stats {
+    margin-top: 12px; padding: 10px 14px;
+    background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+    color: #8b949e; font-size: 12px; white-space: pre-wrap;
   }
   #log {
     margin-top: 16px; padding: 12px 16px; white-space: pre-wrap;
@@ -46,12 +62,15 @@
 <header>
   <h1>wasm-apps-mvp — UI artifact loaded by URL, executed client-side</h1>
   <div class="meta" id="m-api"></div>
+  <div class="meta" id="m-mode"></div>
   <div class="meta" id="m-pkg"></div>
   <div class="meta" id="m-room"></div>
   <div class="meta" id="m-artifact"></div>
   <div class="meta" id="m-hash"></div>
 </header>
+<div id="apps"></div>
 <div id="scene"><span class="meta">loading…</span></div>
+<div id="stats"></div>
 <div id="err"></div>
 <div id="log"></div>
 
@@ -59,40 +78,85 @@
 "use strict";
 
 const q = new URLSearchParams(location.search);
-const api  = (q.get("api")  || "http://localhost:8080").replace(/\/+$/, "");
-const pkg  = (q.get("pkg")  || api + "/counter").replace(/\/+$/, "");
-const room = q.get("room") || "main";
-const app  = q.get("app")  || "counter";
-const user = q.get("user") || "ann";
+const api      = (q.get("api")  || "http://localhost:8080").replace(/\/+$/, "");
+const pkgParam = q.get("pkg");                          // explicit pkg override (HTTP fallback)
+const room     = q.get("room") || "main";
+const appParam = q.get("app")  || "counter";
+const user     = q.get("user") || "ann";
 
 const sceneEl = document.getElementById("scene");
 const errEl   = document.getElementById("err");
 const logEl   = document.getElementById("log");
+const statsEl = document.getElementById("stats");
+const appsEl  = document.getElementById("apps");
 
 function log(step, msg) {
   const div = document.createElement("div");
-  div.innerHTML = `<span class="step">${step}</span> ${msg}`;
+  const s = document.createElement("span");
+  s.className = "step";
+  s.textContent = step;
+  div.append(s, " " + msg);
   logEl.appendChild(div);
   logEl.scrollTop = logEl.scrollHeight;
 }
 function fail(msg) { errEl.textContent += msg + "\n"; }
 
-// ---- provenance header ----
-document.getElementById("m-api").innerHTML     = `API: <b>${api}</b>`;
-document.getElementById("m-pkg").innerHTML     = `Package: <b>${pkg}</b>`;
-document.getElementById("m-room").innerHTML   = `Room: <b>${room}</b>  App: <b>${app}</b>  User: <b>${user}</b>`;
-document.getElementById("m-artifact").textContent = `UI artifact: ${pkg}/ui/ui.wasm`;
+// ---- provenance header (static parts) ----
+document.getElementById("m-api").innerHTML = `API: <b>${api}</b>`;
+document.getElementById("m-room").innerHTML = `Room: <b>${room}</b>  App: <b id="m-app">${appParam}</b>  User: <b>${user}</b>`;
+
+// ================= transport state =================
+// mode: "connecting" -> "websocket" (hello received) or "http" (fallback).
+// In websocket mode `trees` is the authoritative local mirror of the app's
+// committed path->value map, mutated only by `changes` broadcasts; every
+// other client in the room converges to the same state the same way.
+let mode = "connecting";
+let ws = null;
+let wsState = "—";              // — | connecting | connected | closed
+let helloSeen = false;          // hello received on the CURRENT socket
+let everHello = false;          // any socket ever completed hello
+let apps = [];                  // [{id, pkg}] from hello
+let currentApp = null;
+let currentPkg = null;
+let appSeq = 0;                 // selectApp race token
+let stateReady = false;         // initial GET state done for currentApp
+let pendingChanges = [];        // changes msgs queued until stateReady
+let trees = {};                 // flat path -> value, current app only
+let localRev = 0;
+let backoff = 1000;
+
+const stats = {
+  changes: 0,                   // change ops applied (cumulative)
+  last: { total: 0, changed: 0, diff: 0, obs: null, obsAttr: null },
+  totals: { diff: 0 },
+};
+let obsTotal = 0, obsAttr = 0;  // MutationObserver ground truth (records)
+
+function paintStats() {
+  const L = stats.last;
+  document.getElementById("m-mode").innerHTML =
+    `Mode: <b class="${mode === "websocket" ? "ok" : mode === "http" ? "bad" : ""}">${mode}</b>` +
+    `  ws: <b>${wsState}</b>`;
+  const appEl = document.getElementById("m-app");
+  if (appEl && currentApp) appEl.textContent = currentApp;
+  const obs = L.obs == null ? "—" : `${L.obs}${L.obsAttr ? ` (${L.obsAttr} attr)` : ""}`;
+  statsEl.textContent =
+    `app: ${currentApp || "—"}   rev: ${localRev}   changes applied: ${stats.changes}\n` +
+    `last update — scene nodes: ${L.total} total / ${L.changed} changed` +
+    `   | diff mutations: ${L.diff}   | observer mutations: ${obs}\n` +
+    `totals — diff mutations: ${stats.totals.diff}   | observer mutations: ${obsTotal}`;
+}
+
+// ================= wasm guest plumbing (wasm-app-ui/1 ABI) =================
+// Exports: in_ptr()/out_ptr() -> u32 (call once; buffers are pre-reserved,
+// addresses are stable), frame(len) -> u32. Input JSON at in_ptr, output
+// JSON at out_ptr. `memory` is exported by the cdylib.
+let guest = null; // { exports, inPtr, outPtr }
 
 async function sha256hex(buf) {
   const digest = await crypto.subtle.digest("SHA-256", buf);
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
 }
-
-// ---- wasm guest plumbing (wasm-app-ui/1 ABI) ----
-// Exports: in_ptr()/out_ptr() -> u32 (call once; buffers are pre-reserved,
-// addresses are stable), frame(len) -> u32. Input JSON at in_ptr, output
-// JSON at out_ptr. `memory` is exported by the cdylib.
-let guest = null; // { exports, inPtr, outPtr }
 
 function instantiate(bytes) {
   return WebAssembly.instantiate(bytes, {}).then(({ instance }) => {
@@ -120,87 +184,307 @@ function callFrame(req) {
   return JSON.parse(new TextDecoder().decode(out));
 }
 
-// ---- room API ----
+// ================= package + room API =================
+function pkgFor(id) {
+  const a = apps.find(x => x.id === id);
+  if (a && a.pkg) return String(a.pkg).replace(/\/+$/, "");
+  if (pkgParam && id === appParam) return pkgParam.replace(/\/+$/, "");
+  return `${api}/${id}`;
+}
+
+async function loadPkg() {
+  const base = currentPkg;
+  log("fetch", `GET ${base}/manifest.json`);
+  const manifest = await (await fetch(`${base}/manifest.json`)).json();
+  document.getElementById("m-pkg").innerHTML =
+    `Package: <b>${base}</b> — id=<b>${manifest.id}</b> abi=<b>${manifest.abi}</b> v${manifest.version}`;
+
+  log("fetch", `GET ${base}/ui/ui.wasm`);
+  const wasmResp = await fetch(`${base}/ui/ui.wasm`);
+  const wasmBytes = await wasmResp.arrayBuffer();
+  const n = wasmBytes.byteLength;
+  const hash = await sha256hex(wasmBytes);
+  const expected = manifest.files && manifest.files["ui/ui.wasm"];
+  const match = expected === hash;
+  document.getElementById("m-artifact").innerHTML =
+    `UI artifact: <b>${base}/ui/ui.wasm</b> — <b>${n}</b> bytes`;
+  document.getElementById("m-hash").innerHTML =
+    `sha256 ${hash} <span class="${match ? "ok" : "bad"}">${match ? "✓ matches manifest" : "✗ MISMATCH (expected " + expected + ")"}</span>`;
+  log("sha256", `${n} bytes -> ${hash} ${match ? "OK" : "MISMATCH"}`);
+  if (!match) throw new Error("ui.wasm sha256 does not match manifest");
+
+  log("wasm", `WebAssembly.instantiate(${n} bytes)`);
+  await instantiate(wasmBytes);
+}
+
 async function getState() {
-  const r = await fetch(`${api}/rooms/${room}/apps/${app}/state`);
+  const r = await fetch(`${api}/rooms/${room}/apps/${currentApp}/state`);
   if (r.status === 404) return { rev: 0, trees: {} }; // app not registered yet
   if (!r.ok) throw new Error(`state ${r.status}: ${await r.text()}`);
   return r.json(); // {rev, trees}
 }
 
-async function postAction(action) {
-  const body = {
+function buildReq(action) {
+  // RunRequest body — identical for the HTTP /action endpoint and the
+  // websocket `action` message's `req` field.
+  return {
     ctx: { actor: "user", id: user, role: "user", now: Date.now() },
     action,
   };
-  const r = await fetch(`${api}/rooms/${room}/apps/${app}/action`, {
+}
+
+async function postAction(action) {
+  const r = await fetch(`${api}/rooms/${room}/apps/${currentApp}/action`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify(buildReq(action)),
   });
   const v = await r.json();
   if (!r.ok) throw new Error(`action ${r.status}: ${JSON.stringify(v)}`);
   return v; // {status:"ok"|"err", changes?, error?, rev}
 }
 
+// ================= app selection =================
+async function selectApp(id) {
+  const seq = ++appSeq;
+  currentApp = id;
+  currentPkg = pkgFor(id);
+  stateReady = false;
+  pendingChanges = [];
+  trees = {};
+  localRev = 0;
+  prevRoot = null; rootEl = null;   // force full rebuild for the new app
+  renderApps();
+  paintStats();
+  try {
+    log("app", `select ${id} — pkg ${currentPkg}`);
+    const [, st] = await Promise.all([loadPkg(), getState()]);
+    if (seq !== appSeq) return; // superseded by a newer selection
+    trees = st.trees || {};
+    localRev = st.rev || 0;
+    stateReady = true;
+    // Flush changes that arrived while the snapshot was in flight. Ops are
+    // absolute set/delete so re-applying an already-committed change is a
+    // no-op; rev ordering is preserved by arrival order.
+    const queued = pendingChanges;
+    pendingChanges = [];
+    for (const m of queued) applyChanges(m);
+    rerender(`state rev=${localRev}`);
+    log("done", `${id} ready — ${mode} mode, ${Object.keys(trees).length} tree paths`);
+  } catch (e) {
+    if (seq !== appSeq) return;
+    fail(`select ${id} failed: ${e.message || e}`);
+    sceneEl.innerHTML = '<span class="bad">load failed — see error below</span>';
+    prevRoot = null; rootEl = null;
+  }
+}
+
+function renderApps() {
+  appsEl.textContent = "";
+  if (mode === "websocket" && apps.length) {
+    for (const a of apps) {
+      const wrap = document.createElement("span");
+      const b = el("button", "app-btn" + (a.id === currentApp ? " active" : ""));
+      b.textContent = a.id;
+      b.onclick = () => selectApp(a.id);
+      const pkgUrl = (a.pkg || `${api}/${a.id}`).replace(/\/+$/, "");
+      if (/^https?:/i.test(pkgUrl)) {
+        const link = document.createElement("a");
+        link.href = pkgUrl;
+        link.textContent = "pkg";
+        link.target = "_blank";
+        link.rel = "noopener";
+        wrap.append(b, link);
+      } else {
+        wrap.append(b);
+      }
+      appsEl.appendChild(wrap);
+    }
+  } else {
+    const chip = el("span", "meta");
+    chip.append("app: ");
+    const strong = document.createElement("b");
+    strong.textContent = currentApp || appParam;
+    chip.append(strong);
+    if (mode === "http") chip.append(" — http mode, room app list unavailable");
+    appsEl.appendChild(chip);
+  }
+}
+
+// ================= websocket transport =================
+// Wire protocol (frozen):
+//   server -> {"type":"hello","room":..,"apps":[{id,pkg}]}
+//   client -> {"type":"action","app":..,"req":<RunRequest body>}
+//   server -> {"type":"changes","app":..,"rev":N,"changes":[{path,op}]}
+//   server -> {"type":"action_result","app":..,"ok":bool,"rev":N,"output"|"error"}
+function wsUrl() {
+  return api.replace(/^http/i, "ws") + `/rooms/${room}/ws`;
+}
+
+function connectWs() {
+  if (typeof WebSocket === "undefined") { startHttp("WebSocket API unavailable"); return; }
+  wsState = "connecting";
+  helloSeen = false;
+  paintStats();
+  let sock;
+  try {
+    sock = new WebSocket(wsUrl());
+  } catch (e) {
+    startHttp(`ws error: ${e.message}`);
+    return;
+  }
+  ws = sock;
+  log("ws", `connect ${wsUrl()}`);
+  const helloTimer = setTimeout(() => {
+    if (!helloSeen) {
+      try { sock.close(); } catch (_) {}
+      startHttp("no hello within 3s");
+    }
+  }, 3000);
+  sock.onopen = () => { wsState = "connecting"; paintStats(); };
+  sock.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); } catch (_) { log("ws", "non-JSON frame ignored"); return; }
+    switch (m.type) {
+      case "hello":         onHello(m); break;
+      case "changes":       onChanges(m); break;
+      case "action_result": onActionResult(m); break;
+      default:              log("ws", `unknown message type: ${m.type}`);
+    }
+  };
+  sock.onerror = () => { /* onclose always follows */ };
+  sock.onclose = (ev) => {
+    clearTimeout(helloTimer);
+    if (!everHello) { startHttp(`ws closed before hello (code ${ev.code})`); return; }
+    wsState = "closed — retrying";
+    paintStats();
+    log("ws", `closed code=${ev.code} — reconnect in ${backoff}ms`);
+    setTimeout(connectWs, backoff);
+    backoff = Math.min(backoff * 2, 8000);
+  };
+}
+
+function onHello(m) {
+  helloSeen = true;
+  everHello = true;
+  backoff = 1000;
+  mode = "websocket";
+  wsState = "connected";
+  apps = Array.isArray(m.apps) ? m.apps : [];
+  log("hello", `room=${m.room} apps=[${apps.map(a => a.id).join(", ")}]`);
+  renderApps();
+  paintStats();
+  const known = apps.some(a => a.id === currentApp);
+  if (!currentApp || !known) {
+    // Auto-select ?app= when the room offers it, else the first app.
+    const want = apps.some(a => a.id === appParam)
+      ? appParam
+      : (apps.length ? apps[0].id : appParam);
+    selectApp(want);
+  } else {
+    // (Re)sync committed state after (re)connect; user selection kept.
+    selectApp(currentApp);
+  }
+}
+
+function onActionResult(m) {
+  const tag = `action_result app=${m.app} ok=${m.ok}` + (m.rev != null ? ` rev=${m.rev}` : "");
+  if (m.ok) {
+    log("action", `${tag}${m.output !== undefined ? " out=" + JSON.stringify(m.output) : ""}`);
+  } else {
+    log("action", `${tag} err=${m.error || "?"}`);
+    fail(`action rejected: ${m.error || "unknown"}`);
+  }
+}
+
+// proto::ChangeOp JSON: Set(v) -> {"set": v}; Delete -> "delete" (unit
+// variant). Accept the {"delete": ..} object form too for robustness.
+function applyChange(ch) {
+  const op = ch && ch.op;
+  const path = ch && ch.path;
+  if (typeof path !== "string") return;
+  if (op === "delete" || (op && typeof op === "object" && "delete" in op)) {
+    delete trees[path];
+  } else if (op && typeof op === "object" && "set" in op) {
+    trees[path] = op.set;
+  } else {
+    log("ws", `unknown change op: ${JSON.stringify(op)}`);
+  }
+}
+
+function applyChanges(m) {
+  let n = 0;
+  for (const ch of m.changes || []) { applyChange(ch); n++; }
+  if (m.rev != null) localRev = m.rev;
+  stats.changes += n;
+  return n;
+}
+
+function onChanges(m) {
+  if (!m || m.app !== currentApp) return; // other apps resync on select
+  if (!stateReady) { pendingChanges.push(m); return; }
+  const n = applyChanges(m);
+  rerender(`changes rev=${localRev} app=${m.app} (${n} ops)`);
+}
+
+function startHttp(reason) {
+  if (mode === "http") return;
+  mode = "http";
+  wsState = "—";
+  log("mode", `websocket unavailable (${reason}) — HTTP fallback: POST action + GET state per update`);
+  renderApps();
+  paintStats();
+  selectApp(appParam);
+}
+
+// ================= actions =================
+async function sendAction(action) {
+  log("action", JSON.stringify(action));
+  if (mode === "websocket" && ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "action", app: currentApp, req: buildReq(action) }));
+    return; // UI updates via the `changes` broadcast; result via action_result
+  }
+  // HTTP fallback (also used per-call while a ws reconnect is in flight).
+  try {
+    const out = await postAction(action);
+    log("action", `-> ${JSON.stringify(out)}`);
+    if (out.status === "err") fail(`action rejected: ${out.error}`);
+    else if (Array.isArray(out.changes)) stats.changes += out.changes.length;
+    await refresh();
+  } catch (e) {
+    fail(`action failed: ${e.message}`);
+  }
+}
+
 async function refresh() {
   const st = await getState();
-  const scene = callFrame({ user, now: Date.now(), trees: st.trees || {} });
-  render(scene.root);
-  log("frame", `rev=${st.rev} trees=${JSON.stringify(st.trees)}`);
+  trees = st.trees || {};
+  localRev = st.rev || 0;
+  rerender(`state rev=${localRev}`);
 }
 
-// ---- scene renderer (proto::Node: column|row|text|button|input) ----
-function render(node) {
-  sceneEl.textContent = "";
-  sceneEl.appendChild(nodeView(node));
+function rerender(reason) {
+  if (!guest) return;
+  const scene = callFrame({ user, now: Date.now(), trees });
+  renderScene(scene);
+  log("frame", `${reason} — ${Object.keys(trees).length} tree paths`);
 }
 
-function nodeView(n) {
-  switch (n.kind) {
-    case "column": {
-      const d = el("div", "col");
-      n.children.forEach(c => d.appendChild(nodeView(c)));
-      return d;
-    }
-    case "row": {
-      const d = el("div", "row");
-      n.children.forEach(c => d.appendChild(nodeView(c)));
-      return d;
-    }
-    case "text": {
-      const s = document.createElement("span");
-      s.className = "scene-text";
-      s.textContent = n.text;
-      return s;
-    }
-    case "button": {
-      const b = document.createElement("button");
-      b.textContent = n.label;
-      b.onclick = () => sendAction(n.action);
-      return b;
-    }
-    case "input": {
-      const wrap = el("div", "row");
-      const lab = document.createElement("span");
-      lab.textContent = n.label + ":";
-      const inp = document.createElement("input");
-      inp.type = "text";
-      inp.value = n.value || "";
-      const send = () => {
-        const action = Object.assign({}, n.action, { text: inp.value });
-        sendAction(action);
-      };
-      inp.onkeydown = e => { if (e.key === "Enter") send(); };
-      const btn = document.createElement("button");
-      btn.textContent = "set";
-      btn.onclick = send;
-      wrap.append(lab, inp, btn);
-      return wrap;
-    }
-    default:
-      return el("span", "scene-text", `unknown node kind: ${n.kind}`);
-  }
+// ================= scene renderer: keyed diff =================
+// Every scene node maps to exactly one DOM element; the element for node at
+// index-path "0.1.2" is stored implicitly by position — children of a
+// column/row line up 1:1 with `node.children`, so a recursive pairwise diff
+// keeps unchanged subtrees' DOM nodes untouched. Changed leaves get a brief
+// .flash outline; a MutationObserver on #scene counts real DOM mutations as
+// ground truth next to the diff's own estimate.
+let prevRoot = null;  // last rendered scene root (proto::Node JSON)
+let rootEl = null;    // its DOM element, child of #scene
+
+function countNodes(n) {
+  let c = 1;
+  const kids = n.children;
+  if (Array.isArray(kids)) for (const ch of kids) c += countNodes(ch);
+  return c;
 }
 
 function el(tag, cls, text) {
@@ -210,51 +494,218 @@ function el(tag, cls, text) {
   return e;
 }
 
-async function sendAction(action) {
-  log("action", `POST ${action ? JSON.stringify(action) : "null"}`);
-  try {
-    const out = await postAction(action);
-    log("action", `-> ${JSON.stringify(out)}`);
-    if (out.status === "err") fail(`action rejected: ${out.error}`);
-    await refresh();
-  } catch (e) {
-    fail(`action failed: ${e.message}`);
+function flashEl(e) {
+  e.classList.add("flash");
+  clearTimeout(e._flashT);
+  e._flashT = setTimeout(() => e.classList.remove("flash"), 500);
+}
+
+function buildNode(n, path, d) {
+  // d.muts counts DOM-level ops (element create, text/value set, child
+  // attach) — an estimate shown next to the MutationObserver's record count.
+  const bump = () => { d.muts++; };
+  switch (n.kind) {
+    case "column":
+    case "row": {
+      bump();
+      const e = document.createElement("div");
+      e.className = n.kind === "column" ? "col" : "row";
+      e._key = path;
+      const kids = n.children || [];
+      for (let i = 0; i < kids.length; i++) {
+        e.appendChild(buildNode(kids[i], `${path}.${i}`, d));
+        bump();
+      }
+      return e;
+    }
+    case "text": {
+      bump();
+      const s = document.createElement("span");
+      s.className = "scene-text";
+      s.textContent = n.text;
+      bump();
+      return s;
+    }
+    case "button": {
+      bump();
+      const b = document.createElement("button");
+      b._action = n.action;               // latest action payload, no DOM cost
+      b.textContent = n.label;
+      bump();
+      b.onclick = () => sendAction(b._action);
+      return b;
+    }
+    case "input": {
+      bump();
+      const w = document.createElement("div");
+      w.className = "row";
+      w._key = path;
+      bump();
+      const lab = document.createElement("span");
+      lab.textContent = (n.label || "") + ":";
+      bump();
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.value = n.value || "";
+      inp._dirty = false;                 // user typing unsubmitted text
+      inp.oninput = () => { inp._dirty = true; };
+      const send = () => {
+        const action = Object.assign({}, w._action, { text: inp.value });
+        inp._dirty = false;
+        sendAction(action);
+      };
+      inp.onkeydown = (e) => { if (e.key === "Enter") send(); };
+      bump();
+      const btn = document.createElement("button");
+      btn.textContent = "set";
+      bump();
+      btn.onclick = send;
+      w._labelEl = lab;
+      w._inputEl = inp;
+      w._action = n.action;
+      w.append(lab, inp, btn);
+      bump(); bump(); bump();
+      return w;
+    }
+    default: {
+      bump();
+      return el("span", "scene-text", `unknown node kind: ${n.kind}`);
+    }
   }
 }
 
-// ---- boot ----
-(async () => {
-  try {
-    log("fetch", `GET ${pkg}/manifest.json`);
-    const manifest = await (await fetch(`${pkg}/manifest.json`)).json();
-    document.getElementById("m-pkg").innerHTML =
-      `Package: <b>${pkg}</b> — id=<b>${manifest.id}</b> abi=<b>${manifest.abi}</b> v${manifest.version}`;
-
-    log("fetch", `GET ${pkg}/ui/ui.wasm`);
-    const wasmResp = await fetch(`${pkg}/ui/ui.wasm`);
-    const wasmBytes = await wasmResp.arrayBuffer();
-    const n = wasmBytes.byteLength;
-    const hash = await sha256hex(wasmBytes);
-    const expected = manifest.files && manifest.files["ui/ui.wasm"];
-    const match = expected === hash;
-    document.getElementById("m-artifact").innerHTML =
-      `UI artifact: <b>${pkg}/ui/ui.wasm</b> — <b>${n}</b> bytes`;
-    document.getElementById("m-hash").innerHTML =
-      `sha256 ${hash} <span class="${match ? "ok" : "bad"}">${match ? "✓ matches manifest" : "✗ MISMATCH (expected " + expected + ")"}</span>`;
-    log("sha256", `${n} bytes -> ${hash} ${match ? "OK" : "MISMATCH"}`);
-    if (!match) throw new Error("ui.wasm sha256 does not match manifest");
-
-    log("wasm", `WebAssembly.instantiate(${n} bytes)`);
-    await instantiate(wasmBytes);
-
-    log("api", `GET ${api}/rooms/${room}/apps/${app}/state`);
-    await refresh();
-    log("done", "ready — buttons post actions through the room API");
-  } catch (e) {
-    fail(`boot failed: ${e.message || e}`);
-    sceneEl.innerHTML = '<span class="bad">boot failed — see error below</span>';
+// Patch `el` (DOM for scene node `o`) in place to render `n`.
+// Returns the element to keep — `el` itself, or a replacement the caller
+// must insert. `d` accumulates {muts, changed, flashes} for this update.
+function patchNode(el, o, n, path, d) {
+  if (!el || !o || o.kind !== n.kind) {
+    const ne = buildNode(n, path, d);
+    d.changed += countNodes(n);
+    d.flashes.push(ne);
+    return ne;
   }
-})();
+  switch (n.kind) {
+    case "column":
+    case "row":
+      patchChildren(el, o.children || [], n.children || [], path, d);
+      return el;
+    case "text":
+      if (o.text !== n.text) {
+        el.textContent = n.text;
+        d.muts++; d.changed++;
+        d.flashes.push(el);
+      }
+      return el;
+    case "button":
+      el._action = n.action;
+      if (o.label !== n.label) {
+        el.textContent = n.label;
+        d.muts++; d.changed++;
+        d.flashes.push(el);
+      }
+      return el;
+    case "input": {
+      el._action = n.action;
+      const inp = el._inputEl;
+      const labelChanged = o.label !== n.label;
+      const valueChanged = o.value !== n.value;
+      if (labelChanged || valueChanged) {
+        d.changed++;
+        if (labelChanged) {
+          el._labelEl.textContent = (n.label || "") + ":";
+          d.muts++;
+        }
+        // Don't clobber unsubmitted typing; committed value wins otherwise.
+        if (valueChanged && !inp._dirty && inp.value !== (n.value || "")) {
+          inp.value = n.value || "";
+          d.muts++;
+        }
+        d.flashes.push(el);
+      }
+      return el;
+    }
+    default:
+      if (JSON.stringify(o) !== JSON.stringify(n)) {
+        const ne = buildNode(n, path, d);
+        d.changed += countNodes(n);
+        d.flashes.push(ne);
+        return ne;
+      }
+      return el;
+  }
+}
+
+// Children of a column/row map 1:1 onto its DOM children by index — the
+// node's key-path IS its position, so pairwise patching is exact.
+function patchChildren(container, oldKids, newKids, path, d) {
+  const els = Array.from(container.children);
+  const m = Math.min(els.length, newKids.length);
+  for (let i = 0; i < m; i++) {
+    const p = `${path}.${i}`;
+    const ne = patchNode(els[i], oldKids[i], newKids[i], p, d);
+    if (ne !== els[i]) {
+      container.replaceChild(ne, els[i]);
+      d.muts++;
+    }
+  }
+  for (let i = m; i < newKids.length; i++) {
+    const p = `${path}.${i}`;
+    const ne = buildNode(newKids[i], p, d);
+    container.appendChild(ne);
+    d.muts++;
+    d.changed += countNodes(newKids[i]);
+    d.flashes.push(ne);
+  }
+  for (let i = m; i < els.length; i++) {
+    container.removeChild(els[i]);
+    d.muts++;
+    d.changed += countNodes(oldKids[i]);
+  }
+}
+
+function renderScene(scene) {
+  const newRoot = scene && scene.root ? scene.root : { kind: "text", text: "(empty scene)" };
+  const d = { muts: 0, changed: 0, flashes: [] };
+  const obsMark = { total: obsTotal, attr: obsAttr };
+  if (!rootEl || !prevRoot) {
+    sceneEl.textContent = "";
+    rootEl = buildNode(newRoot, "0", d);
+    sceneEl.appendChild(rootEl);
+    d.muts++;
+    d.changed = countNodes(newRoot);
+    d.flashes.push(rootEl);
+  } else {
+    const ne = patchNode(rootEl, prevRoot, newRoot, "0", d);
+    if (ne !== rootEl) {
+      sceneEl.replaceChild(ne, rootEl);
+      d.muts++;
+      rootEl = ne;
+    }
+  }
+  prevRoot = newRoot;
+  for (const e of d.flashes) flashEl(e);
+  stats.last = { total: countNodes(newRoot), changed: d.changed, diff: d.muts, obs: null, obsAttr: null };
+  stats.totals.diff += d.muts;
+  paintStats();
+  // MutationObserver callbacks are delivered as a microtask after the DOM
+  // ops above; read the delta on the next tick.
+  setTimeout(() => {
+    stats.last.obs = obsTotal - obsMark.total;
+    stats.last.obsAttr = obsAttr - obsMark.attr;
+    paintStats();
+  }, 0);
+}
+
+// Ground truth: every real DOM mutation inside the scene container.
+const sceneObserver = new MutationObserver((recs) => {
+  obsTotal += recs.length;
+  for (const r of recs) if (r.type === "attributes") obsAttr++;
+});
+sceneObserver.observe(sceneEl, { childList: true, subtree: true, characterData: true, attributes: true });
+
+// ================= boot =================
+paintStats();
+connectWs();
 </script>
 </body>
 </html>
