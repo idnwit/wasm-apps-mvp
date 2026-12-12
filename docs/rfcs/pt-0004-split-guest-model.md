@@ -1,4 +1,4 @@
-# PT-0004: Split guest model — một package, hai guest, hai vai trò
+# PT-0004: Split guest model — one package, two guests, two roles
 
 | Field   | Value      |
 |---------|------------|
@@ -7,35 +7,36 @@
 | Authors | giangndm   |
 | Created | 2026-12-12 |
 | Updated | 2026-12-12 |
-| Owns    | split guest model: một package hai guest vai trò disjoint — logic guest authoritative chạy host-side, view guest pure chạy client-side |
+| Owns    | split guest model: one package, two guests with disjoint roles — authoritative logic guest runs host-side, pure view guest runs client-side |
 
-Abstract. Một package phân phối ([PT-0001](pt-0001-wasm-app-package.md)) mang hai wasm guest nói cùng ABI
-([PT-0002](pt-0002-guest-abi.md)) nhưng vai trò disjoint: logic guest chạy duy nhất trên authority host — decode
-action, mutate draft state, emit changes — còn view guest là pure function chạy trên replica ở client. Host sở
-hữu committed state, guest sở hữu draft; ranh giới giữa chúng là các change absolute per-path. Client chỉ là
-replica cộng intent sender, không bao giờ authority. Cùng package cho cùng behaviour trên mọi tier;
-`snapshot`/`restore` cho draft sống sót qua restart. Scene do view guest emit tuân [PT-0003](pt-0003-scene-contract.md).
+Abstract. A distributed package ([PT-0001](pt-0001-wasm-app-package.md)) carries two wasm guests speaking the
+same ABI ([PT-0002](pt-0002-guest-abi.md)) but with disjoint roles: the logic guest runs only on the authority
+host — decoding actions, mutating draft state, emitting changes — while the view guest is a pure function
+running on the client replica. The host owns committed state, the guest owns draft; the boundary between them
+is absolute per-path changes. The client is only a replica plus an intent sender, never authority. The same
+package yields the same behaviour on every tier; `snapshot`/`restore` let drafts survive restart. Scenes emitted
+by the view guest follow [PT-0003](pt-0003-scene-contract.md).
 
-## Hai vai trò
+## Two roles
 
-Là gì: package chứa hai artifact wasm; role của mỗi artifact là convention của pattern này.
+What it is: a package holds two wasm artifacts; each artifact's role is a convention of this pattern.
 
 | | Logic guest | View guest |
 |---|---|---|
-| Vai trò | authoritative: quyết định mọi mutation | pure: map state → scene |
-| State | giữ draft state (theo PT-0002) | stateless |
-| Call target chính | `run`, `snapshot`, `restore` | `frame` |
-| Nơi chạy | chỉ trên authority host | client local, hoặc host cho consumer không chạy wasm |
-| Số instance | đúng một per scope | một per consumer |
+| Role | authoritative: decides every mutation | pure: maps state → scene |
+| State | holds draft state (per PT-0002) | stateless |
+| Main call target | `run`, `snapshot`, `restore` | `frame` |
+| Runs on | only on the authority host | client local, or host for consumers that do not run wasm |
+| Instances | exactly one per scope | one per consumer |
 
-- Cả hai đều nói ABI của [PT-0002](pt-0002-guest-abi.md); export set phân biệt vai trò, không phải ABI khác nhau.
-- Logic guest chỉ execute trên authority host; client không chạy nó.
-- View guest chạy được mọi tier có wasm runtime: cùng bytes, cùng output — package chỉ cần ship một lần.
-- Hai vai trò không trộn: logic guest không render, view guest không mutate.
+- Both speak the [PT-0002](pt-0002-guest-abi.md) ABI; the export set distinguishes roles, not a different ABI.
+- The logic guest executes only on the authority host; clients do not run it.
+- The view guest runs on any tier with a wasm runtime: same bytes, same output — the package ships once.
+- The roles never mix: the logic guest does not render, the view guest does not mutate.
 
-## Luồng end-to-end
+## End-to-end flow
 
-Là gì: đường đi của một intent từ client tới committed change và scene mới.
+What it is: the path of an intent from the client to a committed change and a new scene.
 
 ```mermaid
 sequenceDiagram
@@ -45,92 +46,117 @@ sequenceDiagram
     participant H as Authority host
     participant G as Logic guest
     participant O as Other clients
-    U->>C: intent (action payload từ scene node)
+    U->>C: intent (action payload from a scene node)
     C->>H: action + context
     H->>G: run(request)
-    G-->>H: changes[] hoặc reject
+    G-->>H: changes[] or reject
     H->>H: commit: apply changes, rev+1
     H-->>C: outcome + changes
-    H-->>O: changes (fan-out trong scope)
+    H-->>O: changes (fan-out within scope)
     C->>V: view(replica, viewer, now)
     V-->>C: scene
     C-->>U: scene → renderer
 ```
 
-- Mọi mutation đi qua đúng một `run` call trên logic guest; không có mutation path thứ hai.
-- Commit nguyên tử theo call: mọi change của một `Ok` apply cùng nhau, `rev` tăng một, fan-out một lần. `Err` không commit gì.
-- Mỗi client trong scope nhận cùng committed changes theo cùng thứ tự → converge trên cùng state.
-- Client re-view mỗi khi replica đổi, dù change đến từ action của mình hay của client khác.
+- Every mutation goes through exactly one `run` call on the logic guest; there is no second mutation path.
+- Commit is atomic per call: all changes of one `Ok` apply together, `rev` increments by one, fan-out happens
+  once. `Err` commits nothing.
+- Every client in scope receives the same committed changes in the same order → converges on the same state.
+- The client re-views whenever the replica changes, whether the change came from its own action or another
+  client's.
 
-## Ranh giới draft và committed
+## Draft/committed boundary
 
-Là gì: guest giữ draft, host giữ committed; changes là biên giới giữa hai thế giới.
+What it is: the guest holds draft, the host holds committed; changes are the boundary between the two worlds.
 
-- Guest mutate draft trong `run` rồi trả changes; draft và committed chỉ lệch trong một call — sau commit chúng khớp lại.
-- Change nên là absolute per-path (`set` value hoặc `delete` path): apply lặp là no-op nên client mirror idempotent, resync đơn giản.
-- Host lưu snapshot blob sau mỗi commit và `restore` vào instance mới — draft sống sót qua restart/hibernate mà không replay action (mechanics thuộc [PT-0002](pt-0002-guest-abi.md)).
-- Vì guest không import gì (PT-0002), nó không có wall clock hay randomness: mọi thứ nó cần — kể cả time — đến qua input.
+- The guest mutates draft inside `run` then returns changes; draft and committed diverge only within one call —
+  after commit they match again.
+- Changes should be absolute per-path (`set` a value or `delete` a path): re-applying is a no-op, so the client
+  mirror is idempotent and resync is simple.
+- The host stores a snapshot blob after every commit and `restore`s it into a new instance — draft survives
+  restart/hibernate without replaying actions (mechanics belong to [PT-0002](pt-0002-guest-abi.md)).
+- Because the guest imports nothing (PT-0002), it has no wall clock or randomness: everything it needs —
+  including time — arrives through input.
 
 ## Trusted context
 
-Là gì: request tách context tin cậy khỏi action payload opaque.
+What it is: a request separates trusted context from the opaque action payload.
 
-- Mỗi call request gồm hai phần: context (caller identity, role, `now`) và action payload opaque.
-- Guest treat context là authoritative duy nhất; nó không tin actor claim nào bên trong action.
-- Permission rule của app sống trong logic guest: nó đọc role từ context để accept hay reject. Host không enforce rule của app.
-- Host không decode action; decode và validate là việc đầu tiên của logic guest.
+- Every call request has two parts: context (caller identity, role, `now`) and an opaque action payload.
+- The guest treats context as the only authority; it trusts no actor claim inside the action.
+- App permission rules live in the logic guest: it reads role from context to accept or reject. The host does
+  not enforce app rules.
+- The host does not decode actions; decode and validate are the logic guest's first job.
 
-## View guest chạy ở mọi tier
+## View guest runs on every tier
 
-Là gì: view guest là pure function theo [PT-0003](pt-0003-scene-contract.md); nó không biết mình chạy ở đâu.
+What it is: the view guest is a pure function per [PT-0003](pt-0003-scene-contract.md); it does not know where
+it runs.
 
-- Client giữ replica (committed state mirror) rồi gọi view function local: replica đổi → scene mới → renderer. Client không cần hỏi host để vẽ.
-- Host cũng chạy view guest cho consumer không chạy wasm — endpoint headless trả scene do cùng bytes sinh ra.
-- View guest stateless nên không cần `snapshot`/`restore`; mỗi call là pure function của input.
+- The client keeps a replica (committed state mirror) then calls the view function locally: replica changes →
+  new scene → renderer. The client does not ask the host to draw.
+- The host also runs the view guest for consumers that cannot run wasm — the headless endpoint returns scenes
+  produced by the same bytes.
+- The view guest is stateless so it needs no `snapshot`/`restore`; every call is a pure function of input.
 
-## Client không authority
+## Client is not authority
 
-Là gì: client giữ bản sao committed state và gửi intent; nó không bao giờ quyết định mutation.
+What it is: the client keeps a copy of committed state and sends intents; it never decides mutations.
 
-- Client mirror là flat path→value map cộng rev; cập nhật từ state snapshot và changes — cùng semantics set/delete mọi nơi.
-- Client không chạy logic guest, không decode action semantics, không predict hay mutate committed state: mọi thứ nó hiển thị đến từ committed changes.
-- Latency của một intent là một round trip tới authority; đổi lại mọi client thấy cùng một truth, cùng thứ tự.
+- The client mirror is a flat path→value map plus rev; updates come from state snapshots and changes — the same
+  set/delete semantics everywhere.
+- The client does not run the logic guest, decode action semantics, predict or mutate committed state:
+  everything it shows comes from committed changes.
+- An intent's latency is one round trip to the authority; in exchange every client sees the same truth, in the
+  same order.
 
-## Giới hạn
+## Limits
 
-| Không giải quyết | Ghi chú |
+| Not solved | Note |
 |---|---|
-| Offline mutation, multi-authority | Một logic guest per scope; mọi intent phải tới được host |
-| Ephemeral/presence channel | Model chỉ chở committed state; kênh ephemeral là contract riêng |
-| Logic guest untrusted | Sandbox giới hạn syscall, không giới hạn semantics — rule của app vẫn do app tự enforce |
-| Ai được gán context | Pattern giả định context đến từ phía tin cậy; auth layer là việc của deployment |
+| Offline mutation, multi-authority | One logic guest per scope; every intent must reach the host |
+| Ephemeral/presence channel | The model carries only committed state; the ephemeral channel is a separate contract |
+| Untrusted logic guest | The sandbox limits syscalls, not semantics — app rules are still enforced by the app itself |
+| Who gets context assigned | The pattern assumes context comes from a trusted side; the auth layer is deployment's job |
 
-## Nhược điểm
+## Drawbacks
 
-- Hai guest đồng bộ contract bằng convention: action names, tree paths, hằng số nghiệp vụ phải khớp tay — `describe.actions` chỉ là hint, không enforce.
-- Snapshot sau mỗi commit tốn serialize draft state mỗi action.
-- View guest chạy lại mỗi frame: chi phí client tỉ lệ tần suất frame × kích thước replica.
-- Package luôn chứa cả hai artifact kể cả khi một vai trò không dùng (app headless vẫn ship view bytes).
+- Two guests sync their contract by convention: action names, tree paths and business constants must match by
+  hand — `describe.actions` is only a hint, not enforced.
+- A snapshot after every commit costs serializing draft state per action.
+- The view guest reruns every frame: client cost scales with frame rate × replica size.
+- The package always contains both artifacts even when one role is unused (a headless app still ships view
+  bytes).
 
-## Các alternative đã cân nhắc
+## Alternatives considered
 
-| Alternative | Lý do không chọn |
+| Alternative | Why not |
 |---|---|
-| Một guest vừa logic vừa view | Phải chạy mọi tier → draft state và mutation path lộ ra client, hoặc client phải host được authority |
-| Client-side logic + server chỉ sync state | Hai bản logic drift; server không verify được intent |
-| Remote rendering (server gửi pixels) | Mất scene diff và native feel; tốn bandwidth mỗi frame |
-| Native plugin per platform | Mất load-by-URL; mỗi platform một artifact, không còn "một package mọi nơi" |
+| One guest doing both logic and view | Must run on every tier → draft state and the mutation path are exposed to the client, or the client must host the authority |
+| Client-side logic + server only syncs state | Two copies of the logic drift; the server cannot verify intents |
+| Remote rendering (server sends pixels) | Loses scene diff and native feel; costs bandwidth every frame |
+| Native plugin per platform | Loses load-by-URL; one artifact per platform, no more "one package everywhere" |
 
-## Ví dụ: dùng trong hệ thống này
+## Example: use in this system
 
-- [`proto`](../../crates/kits/proto/src/lib.rs): `Manifest`, `RunRequest`/`RunOutput`/`Change`, `FrameRequest`/`Scene`; `Ctx` là trusted context.
-- Guest pairs `counter-server`/`counter-ui`, `poll-server`/`poll-ui`: `poll` mirror hằng `OPTIONS` giữa hai guest bằng convention.
-- [`app-abi`](../../crates/kits/app-abi/src/lib.rs) + [`app-host`](../../crates/kits/app-host/src/lib.rs): export set mỗi vai trò và port `WasmRuntime`/`WasmInstance`.
-- [`room-core`](../../crates/kits/room-core/src/lib.rs): `Room::dispatch` — `run` → apply changes → `rev+1` → `snapshot`; `restore` cho instance mới.
-- Hai host cùng protocol: [`web-demo`](../../crates/apps/web-demo/src/lib.rs) (wasmtime, state in-memory) và [`room` worker](../../crates/apps/room/src/lib.rs) (wasmi trong Durable Object, persist storage); cả hai verify sha256 theo manifest và chạy `ui.wasm` host-side cho endpoint `frame`.
-- [`app-client`](../../crates/kits/app-client/src/lib.rs): session core mirror + `frame()`; [`shell`](../../crates/apps/shell/src/lib.rs) (wasmtime) và `web/ui-demo` (JS `WebAssembly`) là hai client tier dùng chung nó.
-- MVP gap: client hiện tự khai `ctx` (kể cả `role`, `now`) trong `RunRequest`; enforcement thật của trusted context là việc của auth layer phía trên.
+- [`proto`](../../crates/kits/proto/src/lib.rs): `Manifest`, `RunRequest`/`RunOutput`/`Change`,
+  `FrameRequest`/`Scene`; `Ctx` is the trusted context.
+- Guest pairs `counter-server`/`counter-ui`, `poll-server`/`poll-ui`: `poll` mirrors the `OPTIONS` constant
+  between the two guests by convention.
+- [`app-abi`](../../crates/kits/app-abi/src/lib.rs) + [`app-host`](../../crates/kits/app-host/src/lib.rs): the
+  export set per role and the `WasmRuntime`/`WasmInstance` port.
+- [`room-core`](../../crates/kits/room-core/src/lib.rs): `Room::dispatch` — `run` → apply changes → `rev+1` →
+  `snapshot`; `restore` for new instances.
+- Two hosts on the same protocol: [`web-demo`](../../crates/apps/web-demo/src/lib.rs) (wasmtime, in-memory
+  state) and the [`room` worker](../../crates/apps/room/src/lib.rs) (wasmi inside a Durable Object, persisted
+  storage); both verify sha256 per the manifest and run `ui.wasm` host-side for the `frame` endpoint.
+- [`app-client`](../../crates/kits/app-client/src/lib.rs): session core mirror + `frame()`;
+  [`shell`](../../crates/apps/shell/src/lib.rs) (wasmtime) and `web/ui-demo` (JS `WebAssembly`) are two client
+  tiers sharing it.
+- MVP gap: the client currently self-declares `ctx` (including `role`, `now`) in `RunRequest`; real
+  trusted-context enforcement is the job of the auth layer above.
 
-## Câu hỏi chưa giải quyết
+## Open questions
 
-- Hai guest đồng bộ contract bằng convention sẽ drift theo thời gian: có cần shared schema hay codegen cho action/path không, và khi nào.
+- Two guests syncing their contract by convention will drift over time: is a shared schema or codegen needed
+  for actions/paths, and when.

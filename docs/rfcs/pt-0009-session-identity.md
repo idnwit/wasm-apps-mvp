@@ -1,4 +1,4 @@
-# PT-0009: Session identity & ephemeral presence — id do transport cấp, context được stamp, presence ngoài state
+# PT-0009: Session identity & ephemeral presence — transport-issued id, stamped context, presence outside state
 
 | Field   | Value      |
 |---------|------------|
@@ -7,43 +7,44 @@
 | Authors | giangndm   |
 | Created | 2026-12-12 |
 | Updated | 2026-12-12 |
-| Owns    | session identity & ephemeral presence: session id do server cấp per connection, trusted context được stamp lại trước dispatch, fact ephemeral trên kênh riêng không vào state |
+| Owns    | session identity & ephemeral presence: a server-issued session id per connection, trusted context re-stamped before dispatch, ephemeral facts on a separate channel outside state |
 
-Abstract. Handler cần actor identity và thời gian tin cậy, nhưng client có thể tự khai mọi trường trong
-request. Pattern: transport cấp một session id khi client connect vào scope; mọi request sau đó được server
-stamp lại các trường trusted context (actor, role, `now`) từ session trước khi dispatch — claim của client bị
-discard, không merge. Identity khác authentication: ai được join scope và giữ role gì là việc của auth layer;
-pattern chỉ bảo đảm id được stamp là server-issued per connection. Fact ephemeral (ai online, cursor, typing)
-đi trên kênh riêng broadcast tới subscriber — không vào state tree, không rev, không replay; committed state
-vẫn có thể ghi fact bền derive từ identity. Compose [PT-0004](pt-0004-split-guest-model.md) (trusted context)
-và [PT-0006](pt-0006-minimal-delta-session.md) (session tối thiểu).
+Abstract. Handlers need actor identity and trusted time, but a client can self-declare every field in a
+request. The pattern: the transport issues a session id when a client connects to a scope; every later
+request gets its trusted context fields (actor, role, `now`) re-stamped from the session before dispatch —
+the client's claims are discarded, not merged. Identity differs from authentication: who may join a scope
+and which role they hold belongs to the auth layer; the pattern only guarantees the stamped id is
+server-issued per connection. Ephemeral facts (who is online, cursor, typing) travel on a separate channel
+broadcast to subscribers — never into the state tree, no rev, no replay; committed state may still record
+durable facts derived from identity. Composes [PT-0004](pt-0004-split-guest-model.md) (trusted context) and
+[PT-0006](pt-0006-minimal-delta-session.md) (minimal session).
 
-## Thuật ngữ
+## Terms
 
-| Term | Nghĩa |
+| Term | Meaning |
 |---|---|
-| Scope | Đơn vị sync mà subscriber join; mọi thứ dưới đây scoped theo nó |
-| Session id | Định danh do transport cấp cho một connection trong một scope |
-| Trusted context | Bộ trường handler tin cậy: actor id, role, `now` (PT-0004) |
-| Stamping | Server ghi đè trusted context từ session trước khi dispatch |
-| Ephemeral message | Fact không commit: join/leave/heartbeat, cursor, typing |
+| Scope | Sync unit subscribers join; everything below is scoped by it |
+| Session id | Identifier the transport issues for one connection in one scope |
+| Trusted context | The fields a handler trusts: actor id, role, `now` (PT-0004) |
+| Stamping | Server overwrites trusted context from the session before dispatch |
+| Ephemeral message | Uncommitted fact: join/leave/heartbeat, cursor, typing |
 
-## Session identity do transport cấp
+## Transport-issued session identity
 
-Là gì: id do server phát lúc handshake, client không tự chọn.
+What it is: an id the server issues at handshake; the client does not pick it.
 
 ```mermaid
 sequenceDiagram
     participant C as Client
     participant T as Transport (authority)
     participant G as Logic guest
-    C->>T: connect(scope) kèm metadata tự khai
+    C->>T: connect(scope) with self-declared metadata
     T-->>C: hello-ack: session id + catalog
     T-->>C: ephemeral join (broadcast)
-    loop mỗi request
-        C->>T: request + context tự khai
-        T->>T: stamp context từ session + now
-        T->>G: dispatch(request đã stamp)
+    loop per request
+        C->>T: request + self-declared context
+        T->>T: stamp context from session + now
+        T->>G: dispatch(stamped request)
         G-->>T: effect / reject
         T-->>C: result (+ committed deltas)
     end
@@ -51,101 +52,101 @@ sequenceDiagram
     T-->>C: ephemeral leave (broadcast)
 ```
 
-- Session id scoped theo (scope, connection): hai scope của cùng một connection mang hai id khác nhau.
-- Id phát một lần trong handshake/hello-ack; client gửi kèm nó trong mọi request sau đó.
-- Reconnect = connection mới = session id mới; model tối thiểu không có resume semantics.
-- Transport không giữ connection (HTTP thuần) dùng handshake riêng hoặc token phiên do auth layer cấp —
-  cùng một quy tắc: id phải server-issued.
-- Metadata tự khai (display name, profile) đi kèm connect nhưng chỉ cosmetic, untrusted — không bao giờ
-  vào trusted context.
+- A session id is scoped by (scope, connection): two scopes of the same connection carry two different ids.
+- The id is issued once in handshake/hello-ack; the client sends it with every later request.
+- Reconnect = new connection = new session id; the minimal model has no resume semantics.
+- A transport that holds no connection (plain HTTP) uses a separate handshake or an auth-layer session token —
+  same rule: the id must be server-issued.
+- Self-declared metadata (display name, profile) rides along with connect but is cosmetic, untrusted — it
+  never enters trusted context.
 
 ## Context stamping
 
-Là gì: trusted context của [PT-0004](pt-0004-split-guest-model.md) chỉ thật khi server ghi đè nó; đây là chỗ ghi đè xảy ra.
+What it is: [PT-0004](pt-0004-split-guest-model.md)'s trusted context is only real when the server overwrites it; this is where the overwrite happens.
 
-- Trước mỗi dispatch, server overwrite các trường trusted (actor id, nguồn role, `now`) bằng giá trị derive
-  từ session; claim client gửi trong các trường đó bị discard, không merge.
-- `now` là room time do server stamp lúc nhận request; monotonic trong scope, không bao giờ lùi; handler
-  không đọc wall clock.
-- Role trong context là role đã resolve ở transport/auth layer, không phải role client tự khai.
-- Guest vẫn treat context là authoritative — stamping làm trust đó thành thật thay vì giả định.
-- Stamping xảy ra một lần ở biên transport, trước mọi handler/guest call; downstream không re-stamp.
+- Before each dispatch, the server overwrites the trusted fields (actor id, role source, `now`) with values
+  derived from the session; client claims in those fields are discarded, not merged.
+- `now` is server-stamped room time at request receipt; monotonic within the scope, never goes back; handlers
+  never read the wall clock.
+- The context role is the role resolved at the transport/auth layer, not the role the client self-declares.
+- The guest still treats context as authoritative — stamping makes that trust real instead of assumed.
+- Stamping happens once at the transport edge, before any handler/guest call; downstream never re-stamps.
 
-## Identity khác authentication
+## Identity is not authentication
 
-Là gì: pattern cấp danh tính per connection, không quyết ai là ai.
+What it is: the pattern issues per-connection identity; it does not decide who anyone is.
 
-- Ai được join scope, bằng credential gì, giữ role nào — là auth layer của deployment.
-- Pattern chỉ bảo đảm: id trong context là server-issued cho đúng connection đang gửi request.
-- Một principal thật có thể mở nhiều connection → nhiều session id; mapping principal ↔ session là việc auth layer.
-- Không có khái niệm "user" durable trong pattern; durable identity (account, profile bền) sống ở tầng trên.
+- Who may join a scope, with which credential, holding which role — is the deployment's auth layer.
+- The pattern only guarantees: the id in context is server-issued for exactly the connection sending the request.
+- One real principal may open many connections → many session ids; the principal ↔ session mapping is the auth layer's job.
+- There is no durable "user" concept in the pattern; durable identity (account, persistent profile) lives in a higher layer.
 
-## Ephemeral presence là kênh riêng
+## Ephemeral presence is a separate channel
 
-Là gì: fact về kết nối sống — broadcast cho subscriber, không commit.
+What it is: facts about live connections — broadcast to subscribers, never committed.
 
-| Loại | Trigger | Tới ai |
+| Kind | Trigger | To whom |
 |---|---|---|
-| join | connection vào scope | mọi subscriber, kể cả sender |
-| leave | connection đóng hoặc timeout | mọi subscriber |
-| heartbeat | timer server-side | nội bộ; UI suy ra liveness hoặc hỏi roster |
+| join | connection enters scope | every subscriber, sender included |
+| leave | connection closes or times out | every subscriber |
+| heartbeat | server-side timer | internal; the UI derives liveness or asks the roster |
 
-- Ephemeral message là loại frame riêng trên kênh subscriber, phân biệt rõ với committed deltas của
-  [PT-0006](pt-0006-minimal-delta-session.md).
-- Chúng không vào state tree, không tăng rev, không replay, không qua reducer.
-- Subscriber join muộn nhận roster hiện tại một lần (snapshot presence) hoặc tự suy ra từ join/leave stream.
-- Committed state vẫn được ghi durable fact derive từ identity: ví dụ author của một commit = session id
-  tại thời điểm commit — đi qua action bình thường.
-- Roster public trong scope theo mặc định; scope cần roster kín là việc auth layer.
+- An ephemeral message is a separate frame kind on the subscriber channel, clearly distinct from
+  [PT-0006](pt-0006-minimal-delta-session.md)'s committed deltas.
+- They never enter the state tree, never bump rev, never replay, never pass through a reducer.
+- A late-joining subscriber gets the current roster once (presence snapshot) or derives it from the join/leave stream.
+- Committed state may still record durable facts derived from identity: e.g. a commit's author = the session id
+  at commit time — through an ordinary action.
+- The roster is public within the scope by default; a scope needing a closed roster is the auth layer's job.
 
-## Giới hạn
+## Limits
 
-| Không giải quyết | Ghi chú |
+| Not solved | Note |
 |---|---|
-| Authentication | Ai vào scope, role gì: auth layer của deployment |
-| Durable identity | Session id chết theo connection; "cùng một người" qua reconnect do auth map |
-| Ephemeral replay/cursor | Không rev; subscriber lag chỉ thấy fact mới hoặc roster snapshot |
-| Privacy của roster | Ai online là public trong scope; scope kín cần auth ở trên |
-| Resume session | Reconnect = id mới; resume semantics là việc tầng trên |
+| Authentication | Who enters a scope, with which role: the deployment's auth layer |
+| Durable identity | Session id dies with the connection; "same person" across reconnects is mapped by auth |
+| Ephemeral replay/cursor | No rev; a lagging subscriber only sees new facts or a roster snapshot |
+| Roster privacy | Who is online is public within the scope; closed scopes need auth above |
+| Session resume | Reconnect = new id; resume semantics belong to a higher layer |
 
-## Nhược điểm
+## Drawbacks
 
-- Client phải giữ và gửi session id kèm mọi request; transport stateless (HTTP) cần token phiên thay socket.
-- Mỗi request trả giá một session lookup phía server trước dispatch.
-- Reconnect đổi identity: durable fact ghi "ai viết" thấy hai id cho cùng một người nếu không có auth map.
-- Presence không replay → client vào muộn cần roster snapshot hoặc chờ fact mới; thêm một message type.
+- The client must hold and send the session id with every request; a stateless transport (HTTP) needs a session token instead of a socket.
+- Every request pays one session lookup on the server before dispatch.
+- Reconnect changes identity: a durable fact recording "who wrote" sees two ids for the same person without an auth map.
+- Presence does not replay → a late client needs a roster snapshot or waits for new facts; one more message type.
 
-## Các alternative đã cân nhắc
+## Alternatives considered
 
-| Alternative | Lý do không chọn |
+| Alternative | Why not chosen |
 |---|---|
-| Client tự khai identity, server tin | Mọi claim giả được; guest enforce rule trên dữ liệu client kiểm soát |
-| Identity nằm trong action payload | Action opaque của app (PT-0004); tách trusted/untrusted là điểm của pattern |
-| Presence commit vào state rồi xoá | Vào rev/log/replay/permission; ephemeral bị committed hoá, sai semantics |
-| Session id sticky theo principal | Cần auth store phía server; MVP chỉ cần id per connection, resume ở tầng auth |
-| Một kênh chung cho state và presence | Trộn hai semantics committed/ephemeral; subscriber không phân biệt được |
+| Client self-declares identity, server trusts it | Every claim can be forged; the guest enforces rules on client-controlled data |
+| Identity inside the action payload | Actions are app-opaque (PT-0004); separating trusted/untrusted is the point of the pattern |
+| Commit presence into state then delete | Enters rev/log/replay/permission; ephemeral gets committed, wrong semantics |
+| Session id sticky per principal | Needs a server-side auth store; the MVP only needs an id per connection, resume lives in the auth layer |
+| One shared channel for state and presence | Mixes two committed/ephemeral semantics; subscribers cannot tell them apart |
 
-## Ví dụ: dùng trong hệ thống này
+## Example: use in this system
 
-- [`proto`](../../crates/kits/proto/src/lib.rs): `Ctx { actor, id, role, now }` + `Role`; doc đã ghi guest
-  "must treat it as authoritative" — RFC này định nghĩa chỗ server làm cho trust đó thật.
-- [`web-demo`](../../crates/apps/web-demo/src/lib.rs): `WsAction` mang nguyên `RunRequest` từ client —
-  `handle_client_msg` dispatch thẳng `req`; `ws_session` chưa có per-connection identity, `hello` chưa cấp
-  `client_id`, doc tự ghi "there is no presence channel".
-- [`room`](../../crates/apps/room/src/lib.rs): biến thể Durable Object cùng pass-through `RunRequest` qua
-  HTTP `POST .../action`.
-- Mọi client tự dựng ctx hôm nay: [`ui-demo`](../../web/ui-demo/index.html)
+- [`proto`](../../crates/kits/proto/src/lib.rs): `Ctx { actor, id, role, now }` + `Role`; the doc already says
+  the guest "must treat it as authoritative" — this RFC defines where the server makes that trust real.
+- [`web-demo`](../../crates/apps/web-demo/src/lib.rs): `WsAction` carries the client's `RunRequest` verbatim —
+  `handle_client_msg` dispatches `req` directly; `ws_session` has no per-connection identity yet, `hello` does not
+  issue `client_id`, the doc itself notes "there is no presence channel".
+- [`room`](../../crates/apps/room/src/lib.rs): the Durable Object variant also passes `RunRequest` through
+  the HTTP `POST .../action`.
+- Every client builds ctx itself today: [`ui-demo`](../../web/ui-demo/index.html)
   (`ctx:{actor:"user",id:user,role:"user",now:Date.now()}`), [`shell`](../../crates/apps/shell/src/lib.rs),
   [`android-demo`](../../mobile/android-demo/src/lib.rs), [`ios-demo`](../../mobile/ios-demo/src/main.rs).
-- Gap mà RFC đóng: [PT-0004](pt-0004-split-guest-model.md) `## Giới hạn` "Ai được gán context" và
-  "Ephemeral/presence channel"; [PT-0006](pt-0006-minimal-delta-session.md) `## Giới hạn` "Presence".
-- Planned: WS hello-ack cấp `client_id`; action frame được stamp `ctx` trước `Room::dispatch`; thêm presence
-  join/leave broadcast.
+- The gap this RFC closes: [PT-0004](pt-0004-split-guest-model.md) `## Limits` "Who gets context assigned" and
+  "Ephemeral/presence channel"; [PT-0006](pt-0006-minimal-delta-session.md) `## Limits` "Presence".
+- Planned: WS hello-ack issues `client_id`; the action frame gets `ctx` stamped before `Room::dispatch`; add
+  presence join/leave broadcast.
 
-## Câu hỏi chưa giải quyết
+## Open questions
 
-- HTTP-only client lấy session id ở đâu: token trong auth layer hay endpoint handshake riêng — phụ thuộc
-  auth layer chưa viết.
-- Roster snapshot cho late joiner: một message `presence_state` hay suy ra từ stream — chọn khi implement.
-- Session id per (scope, connection) hay per connection toàn cục: MVP chọn per scope; cross-scope identity
-  là việc auth.
+- Where does an HTTP-only client get a session id: a token in the auth layer or a dedicated handshake endpoint — depends
+  on the auth layer not yet written.
+- Roster snapshot for late joiners: one `presence_state` message or derived from the stream — decide at implementation.
+- Session id per (scope, connection) or per connection globally: the MVP picks per scope; cross-scope identity
+  is the auth layer's job.

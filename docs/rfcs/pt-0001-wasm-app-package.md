@@ -1,4 +1,4 @@
-# PT-0001: Wasm app package — distribution unit verify bằng manifest
+# PT-0001: Wasm app package — distribution unit verified by manifest
 
 | Field   | Value      |
 |---------|------------|
@@ -7,50 +7,52 @@
 | Authors | giangndm   |
 | Created | 2026-12-12 |
 | Updated | 2026-12-12 |
-| Owns    | wasm app package: một URL space gồm manifest + artifact wasm, hash-verify trước instantiate |
+| Owns    | wasm app package: a URL space of manifest + wasm artifacts, hash-verified before instantiate |
 
-Abstract. Host cần chạy app do bên thứ ba build, phân phối qua URL và thực thi trên nhiều runtime khác nhau.
-Package gom mọi artifact của app vào một URL space kèm manifest khai báo sha256 từng file; loader fetch theo URL,
-verify hash trước khi instantiate, nên bytes chạy đúng những gì manifest pin. Constraint module không import —
-ABI nằm hoàn toàn ở exports — làm cùng binary chạy trên mọi runtime tuân thủ: JIT, interpreter hay JS bridge.
-Pattern tách distribution khỏi execution: manifest là trust anchor, runtime là chi tiết thay thế được; catalog và
-discovery là lớp optional phía trên, không phải một phần của format.
+Abstract. A host needs to run third-party apps, distributed over URLs and executed on different runtimes.
+The package gathers every app artifact into one URL space with a manifest declaring the sha256 of each file;
+the loader fetches by URL, verifies hashes before instantiate, so the bytes that run are exactly what the
+manifest pins. The no-import module constraint — the ABI lives entirely in exports — makes the same binary
+run on every compliant runtime: JIT, interpreter or JS bridge. This is a pattern that separates distribution
+from execution: the manifest is the trust anchor, the runtime a replaceable detail; catalog and discovery are
+an optional layer on top, not part of the format.
 
 ## Package layout
 
-Là gì: package là một URL space — directory serve qua HTTP hoặc filesystem — chứa manifest và các artifact wasm.
+What it is: a package is a URL space — a directory served over HTTP or a filesystem — containing the manifest
+and wasm artifacts.
 
 ```
-<pkg-base>/<package-id>/
-├── manifest.json      # identity + sha256 của mọi file
-├── <artifact-a>.wasm  # role do convention đặt tên
+<package-id>/
+├── manifest.json      # identity + sha256 of every file
+├── <artifact-a>.wasm  # role by naming convention
 └── <artifact-b>.wasm  # optional
 ```
 
-- Package id trùng tên directory; `{base}/{id}/manifest.json` là điểm vào duy nhất của package.
-- Mọi file ship đều có entry trong `manifest.files`; file ngoài manifest không thuộc package.
-- Một app có thể nhiều artifact theo role — ví dụ một module giữ state, một module thuần render; role là
-  convention của hệ thống, package chỉ là container.
+- The package id matches the directory name; `{base}/{id}/manifest.json` is the package's only entry point.
+- Every shipped file has an entry in `manifest.files`; files outside the manifest do not belong to the package.
+- An app can have multiple artifacts by role — e.g. one state-keeping module, one pure render module; the role
+  is a system convention, the package is only a container.
 
 ## Manifest
 
-Là gì: document JSON duy nhất pin identity, version, ABI và hash của từng file.
+What it is: a single JSON document pinning identity, version, ABI and the hash of each file.
 
-| Field | Nghĩa |
+| Field | Meaning |
 |---|---|
-| `id` | package identity; trùng directory name |
-| `version` | version app report qua self-description của artifact |
-| `abi` | ABI identifier của artifact chính (`name/rev`, versioned) |
-| `files` | map `path -> sha256 hex` cho mọi file |
+| `id` | package identity; matches the directory name |
+| `version` | app version reported via the artifact's self-description |
+| `abi` | ABI identifier of the main artifact (`name/rev`, versioned) |
+| `files` | map `path -> sha256 hex` for every file |
 
-- Loader fetch manifest đầu tiên; nó là trust anchor của toàn bộ load.
-- `files` dùng path relative phân tách `/`; hash là sha256 của raw bytes, recompute lúc load.
-- `abi` là string versioned; loader reject package khai báo ABI nó không hỗ trợ.
-- Manifest tự nó không nằm trong `files`; builder điền `files` sau khi artifact cuối cùng được ghi.
+- The loader fetches the manifest first; it is the trust anchor of the whole load.
+- `files` uses relative paths separated by `/`; the hash is the sha256 of the raw bytes, recomputed at load.
+- `abi` is a versioned string; the loader rejects packages declaring an ABI it does not support.
+- The manifest itself is not in `files`; the builder fills in `files` after the last artifact is written.
 
-## Load và verify
+## Load and verify
 
-Là gì: đường đi của một artifact từ URL tới instance.
+What it is: the path of an artifact from URL to instance.
 
 ```mermaid
 sequenceDiagram
@@ -60,59 +62,64 @@ sequenceDiagram
     L->>P: GET {base}/{id}/manifest.json
     L->>P: GET {base}/{id}/{artifact}
     L->>L: sha256(bytes) == files[path]?
-    alt khớp
+    alt match
         L->>R: instantiate(bytes)
-    else mismatch hoặc thiếu entry
-        L-->>L: reject, không instantiate
+    else mismatch or missing entry
+        L-->>L: reject, no instantiate
     end
 ```
 
-- Verify xảy ra trước instantiate, không bao giờ sau.
-- Hash mismatch hay path thiếu trong `files` reject artifact đó; loader quyết reject cả package.
-- Cùng bytes chạy trên mọi runtime tuân thủ vì module không import — constraint thuộc guest ABI; package chỉ cần
-  giữ artifact ở dạng plain wasm.
-- Loader được cache instance theo package id; persist hay không là việc của host, không của package.
+- Verification happens before instantiate, never after.
+- A hash mismatch or a path missing from `files` rejects that artifact; the loader decides whether to reject
+  the whole package.
+- The same bytes run on every compliant runtime because the module has no imports — a constraint of the guest
+  ABI; the package only needs to keep the artifact as plain wasm.
+- The loader may cache instances by package id; persistence is the host's business, not the package's.
 
-## Catalog và discovery
+## Catalog and discovery
 
-Là gì: cách client tìm package có sẵn; optional, không thuộc format.
+What it is: how clients find available packages; optional, not part of the format.
 
-- Catalog là list `{id, url}` do host serve; một số hệ thống nhét nó vào handshake message thay vì endpoint riêng.
-- Discovery có thể là quét directory (mọi subdir có `manifest.json`) hoặc listing tĩnh; cả hai đều hợp lệ.
-- Client không tự suy ra URL của artifact: mọi path đều đi qua manifest.
+- A catalog is a `{id, url}` list served by the host; some systems embed it in the handshake message instead of
+  a separate endpoint.
+- Discovery can be directory scanning (every subdir with `manifest.json`) or a static listing; both are valid.
+- Clients do not derive artifact URLs themselves: every path goes through the manifest.
 
 ## Test
 
-- Hash mismatch và path thiếu trong `files` đều reject trước instantiate; ABI lạ bị reject ở build/load.
-- Cùng package load được trên hai runtime khác nhau cho cùng kết quả `describe`.
+- Hash mismatch and paths missing from `files` both reject before instantiate; unknown ABIs are rejected at
+  build/load.
+- The same package loads on two different runtimes with the same `describe` result.
 
-## Giới hạn
+## Limits
 
-| Không giải quyết | Ghi chú |
+| Does not solve | Note |
 |---|---|
-| AuthN/authZ của package host | Package giả định transport tin cậy hoặc có lớp auth riêng |
-| Update và rollback | `version` chỉ là số; chọn bản nào là việc catalog/host |
-| Chia sẻ file giữa các package | Mỗi package self-contained; dedup là tối ưu sau |
+| AuthN/authZ of the package host | The package assumes a trusted transport or a separate auth layer |
+| Update and rollback | `version` is just a number; choosing a version is the catalog/host's job |
+| Sharing files between packages | Each package is self-contained; dedup is a later optimization |
 
-## Nhược điểm
+## Drawbacks
 
-- sha256 pin bytes, không pin semantics: hai build khác nhau vẫn là hai package khác nhau.
-- Manifest phải được tin: trên transport đáng tin hash chỉ chống corruption; chống manifest độc hại cần signature.
+- sha256 pins bytes, not semantics: two different builds are still two different packages.
+- The manifest must be trusted: over a trusted transport the hash only guards corruption; guarding against a
+  hostile manifest needs a signature.
 
-## Các alternative đã cân nhắc
+## Alternatives considered
 
-| Alternative | Lý do không chọn |
+| Alternative | Why not chosen |
 |---|---|
-| Signed manifest (key pair) | Thêm key management; MVP chỉ cần integrity |
-| Content-addressed store (hash trong URL) | URL space phức tạp hơn; manifest đã pin bytes |
-| WASM có host imports | Phá portability — bytes không chạy trên mọi runtime |
-| Không verify | Bytes thay đổi âm thầm giữa build và chạy |
+| Signed manifest (key pair) | Added key management; the MVP only needs integrity |
+| Content-addressed store (hash in URL) | More complex URL space; the manifest already pins bytes |
+| WASM with host imports | Breaks portability — bytes would not run on every runtime |
+| No verification | Bytes could change silently between build and run |
 
-## Ví dụ: dùng trong hệ thống này
+## Example: use in this system
 
-- `crates/apps/pack` build cặp guest `<app>-server`/`<app>-ui` ở `wasm32-unknown-unknown --release`, copy ra
-  `dist/<app>/{server.wasm,ui/ui.wasm}`, gọi `describe` qua `WasmRuntime` rồi ghi `manifest.json`.
-- `crates/apps/web-demo` serve `dist/` tĩnh tại `/` nên `{base}/{app}/manifest.json` resolve; `GET /apps` trả
-  catalog `{apps:[{id,pkg}]}`.
-- `crates/apps/room` fetch manifest + artifact theo URL, verify sha256 trước khi instantiate trên wasmi; `shell`,
-  `mobile/*-demo` và `web/ui-demo` làm cùng việc phía client trên wasmtime/wasmi/JS.
+- `crates/apps/pack` builds the guest pair `<app>-server`/`<app>-ui` for `wasm32-unknown-unknown --release`,
+  copies them to `dist/<app>/{server.wasm,ui/ui.wasm}`, calls `describe` through `WasmRuntime` and writes
+  `manifest.json`.
+- `crates/apps/web-demo` serves `dist/` statically at `/` so `{base}/{app}/manifest.json` resolves; `GET /apps`
+  returns the catalog `{apps:[{id,pkg}]}`.
+- `crates/apps/room` fetches manifest + artifacts by URL, verifies sha256 before instantiating on wasmi;
+  `shell`, `mobile/*-demo` and `web/ui-demo` do the same on the client side with wasmtime/wasmi/JS.

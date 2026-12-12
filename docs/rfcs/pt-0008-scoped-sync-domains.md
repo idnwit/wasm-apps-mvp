@@ -1,4 +1,4 @@
-# PT-0008: Scoped sync domains — một scope, nhiều domain sync độc lập
+# PT-0008: Scoped sync domains — one scope, many independent sync domains
 
 | Field   | Value      |
 |---------|------------|
@@ -7,28 +7,29 @@
 | Authors | giangndm   |
 | Created | 2026-12-12 |
 | Updated | 2026-12-12 |
-| Owns    | scoped sync domains: một scope chứa tập named domain `{rev, trees}`, mỗi domain một writer authority riêng, delta channel tag theo domain |
+| Owns    | scoped sync domains: a scope holds a set of named domains `{rev, trees}`, each domain its own writer authority, the delta channel tagged by domain |
 
-Abstract. Một scope cộng tác (room, session) chứa state của nhiều subsystem khác nhau: metadata của scope và
-danh sách extension do host sở hữu, cộng state per-extension do guest của từng extension sở hữu — trong khi mọi
-client sync tất cả qua MỘT session/delta channel. Pattern chia scope thành tập **domain** có tên: mỗi domain là
-`{rev, trees}` — counter revision riêng và flat path→value map riêng, commit bump đúng một domain. Hai loại:
-**managed domain** (host sở hữu, mutation là host operation) và **guest domain** (guest authoritative của
-extension sở hữu, theo [PT-0004](pt-0004-split-guest-model.md)). Delta channel tag mọi change frame bằng domain;
-client giữ một mirror per domain. Install/uninstall là mutation thường trên managed domain — không có control
-channel riêng. Pattern compose [PT-0004](pt-0004-split-guest-model.md) và [PT-0006](pt-0006-minimal-delta-session.md).
+Abstract. A collaboration scope (room, session) holds state for many different subsystems: scope metadata and
+the host-owned extension list, plus per-extension state owned by that extension's guest — while every client
+syncs all of it over ONE session/delta channel. The pattern splits a scope into a set of named **domains**:
+each domain is `{rev, trees}` — its own revision counter and its own flat path→value map, a commit bumps
+exactly one domain. Two kinds: **managed domains** (host-owned, mutations are host operations) and **guest
+domains** (owned by the extension's authoritative guest, per [PT-0004](pt-0004-split-guest-model.md)). The delta
+channel tags every change frame with a domain; the client keeps one mirror per domain. Install/uninstall is an
+ordinary mutation on a managed domain — there is no separate control channel. The pattern composes
+[PT-0004](pt-0004-split-guest-model.md) and [PT-0006](pt-0006-minimal-delta-session.md).
 
-## Thuật ngữ
+## Terms
 
-| Term | Nghĩa |
+| Term | Meaning |
 |---|---|
-| Scope | Đơn vị cộng tác: room/session mà mọi domain thuộc về |
-| Domain | `{rev, trees}` có tên; đơn vị sync, snapshot và delivery nhỏ nhất |
-| Managed / guest domain | Domain do host sở hữu (host operation) / do một guest authoritative của extension sở hữu |
+| Scope | Collaboration unit: the room/session every domain belongs to |
+| Domain | Named `{rev, trees}`; smallest unit of sync, snapshot and delivery |
+| Managed / guest domain | Host-owned domain (host operation) / domain owned by an extension's authoritative guest |
 
 ## Domain model
 
-Là gì: shape của scope và quan hệ giữa các domain.
+What it is: the shape of a scope and the relation between its domains.
 
 ```
 scope
@@ -38,26 +39,26 @@ scope
 └── "ext/poll"       guest     rev · trees · snapshot blob
 ```
 
-- Domain id unique trong scope; `trees` của mọi domain cùng shape: flat `path → value` map, path app-relative trong domain đó.
-- Commit bump đúng một domain's `rev`; không có scope-wide revision. Guest domain có thể kèm host-side extras (snapshot blob của PT-0004).
-- Domain set là dynamic: domain xuất hiện khi được tạo, biến mất khi bị huỷ (xem lifecycle).
+- Domain ids are unique within a scope; every domain's `trees` has the same shape: a flat `path → value` map, path app-relative within that domain.
+- A commit bumps exactly one domain's `rev`; there is no scope-wide revision. A guest domain may carry host-side extras (PT-0004's snapshot blob).
+- The domain set is dynamic: a domain appears when created, disappears when destroyed (see lifecycle).
 
-## Hai loại domain
+## The two domain kinds
 
-Là gì: ai sở hữu và ai được mutate mỗi loại.
+What it is: who owns each kind and who may mutate it.
 
 | | Managed domain | Guest domain |
 |---|---|---|
-| Owner | Host/scope | Một guest authoritative của extension |
-| Mutation | Host operation, không qua guest call | `run` call của guest đó (PT-0004) |
-| Ví dụ | Scope metadata, member list, install registry | State nghiệp vụ của một extension |
+| Owner | Host/scope | One authoritative guest of the extension |
+| Mutation | Host operation, no guest call | That guest's `run` call (PT-0004) |
+| Example | Scope metadata, member list, install registry | An extension's business state |
 
-- Mọi mutation của guest domain đi qua đúng một `run` call; không có mutation path thứ hai (PT-0004).
-- Mọi mutation của managed domain là quyết định của host; không guest nào tự ghi vào, và guest không đọc domain khác.
+- Every guest-domain mutation goes through exactly one `run` call; there is no second mutation path (PT-0004).
+- Every managed-domain mutation is a host decision; no guest writes into it on its own, and a guest does not read other domains.
 
-## Luồng: install rồi commit
+## Flow: install then commit
 
-Là gì: install/uninstall lan truyền như data thường, rồi commit của guest domain chạy trên kênh riêng.
+What it is: install/uninstall propagate as ordinary data, then the guest domain's commits run on their own channel.
 
 ```mermaid
 sequenceDiagram
@@ -65,88 +66,88 @@ sequenceDiagram
     participant H as Host (authority)
     participant G as Logic guest
     participant O as Other clients
-    C->>H: action install "counter" vào managed domain "room"
-    H->>H: set path /apps/counter trong domain "room"
+    C->>H: action install "counter" into managed domain "room"
+    H->>H: set path /apps/counter in domain "room"
     H-->>C: changes(domain=room)
     H-->>O: changes(domain=room)
-    C->>C: mirror[room] đổi → load view artifact của counter
-    C->>H: action vào guest domain "ext/counter"
-    H->>G: run(request) — input slice theo domain đó
+    C->>C: mirror[room] changed → load counter's view artifact
+    C->>H: action into guest domain "ext/counter"
+    H->>G: run(request) — input slice for that domain
     G-->>H: changes[]
-    H->>H: apply vào trees của domain, rev+1
+    H->>H: apply into the domain's trees, rev+1
     H-->>C: changes(domain=ext/counter)
     H-->>O: changes(domain=ext/counter)
-    C->>C: fold vào mirror[ext/counter]
+    C->>C: fold into mirror[ext/counter]
 ```
 
-- Một install là một commit thường trên managed domain: cùng đường validate, cùng đường fan-out.
-- Client suy ra guest domain mới từ delta của managed domain, rồi fetch state snapshot của domain đó khi cần.
+- An install is an ordinary commit on a managed domain: same validate path, same fan-out path.
+- A client derives a new guest domain from the managed domain's delta, then fetches that domain's state snapshot when needed.
 
-## Delta channel và mirror
+## Delta channel and mirror
 
-Là gì: session channel chung chở delta của mọi domain, phân biệt bằng tag.
+What it is: one shared session channel carries the deltas of every domain, distinguished by tag.
 
-- Mọi change frame trên channel mang domain id; một frame chở delta của đúng một domain.
-- Client giữ map `domain → mirror {rev, trees}`; fold delta vào đúng mirror theo tag.
-- Fold rule giữ nguyên: absolute set/delete per path, resync bằng full-state fetch (PT-0006); resync là per domain — một domain lag không chặn domain khác.
-- Cross-domain atomic commit ngoài phạm vi: một logical change chạm hai domain = hai commit riêng.
+- Every change frame on the channel carries a domain id; one frame carries the delta of exactly one domain.
+- The client keeps a `domain → mirror {rev, trees}` map; folds each delta into the right mirror by tag.
+- The fold rule stays the same: absolute set/delete per path, resync by full-state fetch (PT-0006); resync is per domain — one lagging domain does not block another.
+- Cross-domain atomic commit is out of scope: one logical change touching two domains = two separate commits.
 
-## Install/uninstall như data
+## Install/uninstall as data
 
-Là gì: lifecycle của extension biểu diễn bằng mutation trên managed domain.
+What it is: extension lifecycle is expressed as mutations on a managed domain.
 
-- Install = set một path trong managed domain liệt kê extension id và link package; uninstall = delete path đó.
-- Client thấy delta như mọi change khác → load hoặc unload view artifact; không message type mới, không control channel.
-- Guest domain tạo lúc install hoặc first commit, huỷ/archive lúc uninstall — retention là quyết định của host.
+- Install = set a path in a managed domain listing the extension id and package link; uninstall = delete that path.
+- A client sees the delta like any other change → loads or unloads the view artifact; no new message type, no control channel.
+- The guest domain is created at install or first commit, destroyed/archived at uninstall — retention is a host decision.
 
-## Guest isolation và ordering
+## Guest isolation and ordering
 
-Là gì: guest chỉ thấy domain mình, và không có ordering chéo nào được hứa.
+What it is: a guest sees only its own domain, and no cross ordering is promised.
 
-- Input của `run`/`frame` được host slice theo domain sở hữu: guest nhận trees của riêng nó, không thấy domain khác.
-- Namespacing nằm ở domain map của host, không ở path của guest: guest vẫn app-relative (PT-0004).
-- Delta tới theo commit order trong từng domain, interleaving giữa các domain tuỳ ý; client fold từng mirror độc lập, không cần thứ tự chéo.
+- `run`/`frame` input is sliced by the host per owned domain: the guest gets only its own trees, never sees other domains.
+- Namespacing lives in the host's domain map, not in guest paths: guests stay app-relative (PT-0004).
+- Deltas arrive in commit order within each domain, interleaving between domains is arbitrary; the client folds each mirror independently and needs no cross ordering.
 
-## Giới hạn
+## Limits
 
-| Không giải quyết | Ghi chú |
+| Not solved | Note |
 |---|---|
-| Atomic commit chéo domain | Một logical change hai domain = hai commit; compensating logic là việc của app |
-| Ordering/consistency chéo domain | Domains độc lập; client có thể thấy trạng thái "giữa" của một thay đổi hai bước |
-| Guest ghi managed domain | Pattern chỉ định nghĩa host operation; guest có được request một managed write là policy của host |
+| Cross-domain atomic commit | One logical change, two domains = two commits; compensating logic is the app's job |
+| Cross-domain ordering/consistency | Domains are independent; a client may see the "in-between" state of a two-step change |
+| Guest writes managed domain | The pattern only defines host operations; whether a guest may request a managed write is host policy |
 
-## Nhược điểm
+## Drawbacks
 
-- Client giữ N mirror: memory tỉ lệ số domain được subscribe, không chỉ extension đang mở; domain id phải unique và ổn định.
-- Resync per domain làm disconnect recovery phức tạp hơn một snapshot duy nhất; dynamic domain set đòi client học domain mới qua managed delta rồi fetch state — hai bước thay vì một.
+- The client keeps N mirrors: memory scales with subscribed domains, not just open extensions; domain ids must be unique and stable.
+- Per-domain resync makes disconnect recovery more complex than a single snapshot; a dynamic domain set makes the client learn new domains via managed deltas then fetch state — two steps instead of one.
 
-## Các alternative đã cân nhắc
+## Alternatives considered
 
-| Alternative | Lý do không chọn |
+| Alternative | Why not chosen |
 |---|---|
-| Một flat tree chung, path prefix làm namespace | Mất per-domain rev/snapshot/isolation; một rev cho mọi writer; path collision giữa extension |
-| Một session/channel per domain | N kết nối, N hello; mất fan-out gọn và một control path duy nhất |
-| Chỉ guest domains, không managed domain | Install registry và scope metadata không có nhà; lifecycle không biểu diễn được bằng data |
-| Control channel riêng cho install | Đường thứ hai song song delta path; cùng một hiệu ứng nhưng hai protocol phải maintain |
+| One shared flat tree, path prefix as namespace | Loses per-domain rev/snapshot/isolation; one rev for every writer; path collisions between extensions |
+| One session/channel per domain | N connections, N hellos; loses the clean fan-out and single control path |
+| Guest domains only, no managed domain | Install registry and scope metadata have no home; lifecycle cannot be expressed as data |
+| Separate control channel for install | A second path parallel to the delta path; same effect but two protocols to maintain |
 
-## Ví dụ: dùng trong hệ thống này
+## Example: use in this system
 
-- [`room-core`](../../crates/kits/room-core/src/lib.rs): `Room{apps: BTreeMap<String,App>}` với `App{rev, trees,
-  snapshot}` — đã là một tập guest domain per-extension, thiếu đúng managed domain mức room; `dispatch` bump
-  per-app rev, `apply_change` là absolute set/delete. [`proto`](../../crates/kits/proto/src/lib.rs): `Change{path,
-  op}`, `RunRequest`/`RunOutput`, `Ctx` — input của guest hiện là per-app, khớp mô hình slice-theo-domain.
-- [`web-demo`](../../crates/apps/web-demo/src/lib.rs): `broadcast_changes` emit `{type:"changes", app, rev,
-  changes}` — field `app` chính là domain tag hôm nay; `RoomSession` giữ `Room` + guest map.
-  [`app-client`](../../crates/kits/app-client/src/lib.rs) mirror hiện single-domain (trees + rev của một app);
-  pattern đòi mirror per domain. [`web/ui-demo/index.html`](../../web/ui-demo/index.html): `onChanges` lọc
-  `m.app !== currentApp` rồi drop — domain khác chỉ resync khi được chọn lại.
-- [`room`](../../crates/apps/room/src/lib.rs): biến thể DO persist `Room` qua serde — serde shape chính là
-  serialization của domain map.
-- Thay đổi pattern này mở đường: thêm managed domain mức room cho room meta + installed-app list; frame
-  `changes` có field domain tường minh (wire evolution).
+- [`room-core`](../../crates/kits/room-core/src/lib.rs): `Room{apps: BTreeMap<String,App>}` with `App{rev, trees,
+  snapshot}` — already a set of per-extension guest domains, missing exactly a room-level managed domain; `dispatch`
+  bumps the per-app rev, `apply_change` is absolute set/delete. [`proto`](../../crates/kits/proto/src/lib.rs): `Change{path,
+  op}`, `RunRequest`/`RunOutput`, `Ctx` — guest input is already per-app, matching the slice-by-domain model.
+- [`web-demo`](../../crates/apps/web-demo/src/lib.rs): `broadcast_changes` emits `{type:"changes", app, rev,
+  changes}` — the `app` field is today's domain tag; `RoomSession` holds `Room` + guest map.
+  [`app-client`](../../crates/kits/app-client/src/lib.rs) mirror is currently single-domain (trees + rev of one app);
+  the pattern demands a mirror per domain. [`web/ui-demo/index.html`](../../web/ui-demo/index.html): `onChanges` filters
+  `m.app !== currentApp` then drops — other domains only resync when selected again.
+- [`room`](../../crates/apps/room/src/lib.rs): the Durable Object variant persists `Room` via serde — the serde shape is
+  the serialization of the domain map.
+- This pattern opens the way: add a room-level managed domain for room meta + installed-app list; the `changes`
+  frame gets an explicit domain field (wire evolution).
 
-## Câu hỏi chưa giải quyết
+## Open questions
 
-- Retention sau uninstall: huỷ ngay, archive có TTL, hay giữ tới khi reinstall — chưa chốt.
-- Managed domain có cần per-reader filtering không (ví dụ member list chỉ admin đọc phần riêng).
-- Một extension được sở hữu nhiều guest domain, hay nhiều guest share một domain — MVP giả định 1:1.
+- Post-uninstall retention: destroy immediately, archive with a TTL, or keep until reinstall — undecided.
+- Do managed domains need per-reader filtering (e.g. member list readable in part only by admins).
+- May one extension own several guest domains, or do several guests share one domain — the MVP assumes 1:1.
