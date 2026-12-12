@@ -16,24 +16,47 @@
 //! - `GET  /apps`                                → `{"apps":[{id,pkg}]}` catalog
 //! - `GET  /rooms/{room}/apps/{app}/state`       → `{rev, trees}`
 //! - `POST /rooms/{room}/apps/{app}/action`      body [`RunRequest`] → output + `rev`
+//!   (`ctx.now` is always server-stamped; `ctx.id`/`actor` pass through
+//!   self-declared unless an `X-Client-Id` header or `client_id` body
+//!   field is sent — HTTP has no session until the auth layer, PT-0009)
 //! - `GET  /rooms/{room}/apps/{app}/frame?user=&now=` → [`Scene`] JSON bytes
-//! - `GET  /rooms/{room}/ws`                     → WebSocket delta-sync (below)
+//! - `GET  /rooms/{room}/ws`                     → WebSocket delta-sync + presence (below)
 //!
-//! # WebSocket delta-sync (`/rooms/{room}/ws`)
+//! # WebSocket delta-sync + presence (`/rooms/{room}/ws`)
 //!
-//! On connect the server sends
-//! `{"type":"hello","room":..,"apps":[{"id":..,"pkg":..}]}` where `apps`
-//! is the package catalog scanned fresh from `--packages-dir` (every
-//! subdirectory with a `manifest.json`, sorted by `id`; `pkg` is
-//! `{public-base}/{id}`). Client text frames are
-//! `{"type":"action","app":..,"req":<RunRequest>}`. A successful dispatch
-//! — over WS *or* HTTP `/action` — broadcasts
+//! On connect the transport issues a session id and the server sends
+//! `{"type":"hello","room":..,"client_id":"c1","apps":[{"id":..,"pkg":..}]}`
+//! where `apps` is the package catalog scanned fresh from
+//! `--packages-dir` (every subdirectory with a `manifest.json`, sorted by
+//! `id`; `pkg` is `{public-base}/{id}`). `client_id` is `c{n}` per room,
+//! issued once per connection — the client never picks it (PT-0009).
+//!
+//! Client text frames are `{"type":"action","app":..,"req":<RunRequest>}`
+//! and `{"type":"identify","name":..}` (self-declared display name,
+//! cosmetic). Before every dispatch the server re-stamps `req.ctx.id`
+//! (the session `client_id`), `req.ctx.actor` (display name or
+//! `client_id`) and `req.ctx.now` (server room time in ms, monotonic per
+//! room) — client claims in those fields are discarded, not merged.
+//! `ctx.role` still passes through: no auth layer assigns roles yet.
+//!
+//! A successful dispatch — over WS *or* HTTP `/action` — broadcasts
 //! `{"type":"changes","app":..,"rev":..,"changes":[<Change>]}` to every
 //! subscriber of the room and answers the sender
 //! `{"type":"action_result","app":..,"ok":true,"rev":..,"output":..}` or
 //! `{"type":"action_result","app":..,"ok":false,"error":..}`.
-//! Non-action frames get `{"type":"error","error":..}`. Lagged
-//! subscribers simply resync via `/state`; there is no presence channel.
+//! Non-action frames get `{"type":"error","error":..}`.
+//!
+//! Presence is ephemeral and travels on the same subscriber broadcast as
+//! a distinct frame kind — it never enters room state, never bumps `rev`,
+//! never replays. On connect the joiner gets a roster snapshot
+//! `{"type":"presence_state","members":[{"client_id":..,"name"?}...]}`
+//! (snapshot chosen over stream-derived so late joiners need no catch-up)
+//! and every subscriber, joiner included, gets
+//! `{"type":"presence","event":"join","client_id":..,"name"?}`;
+//! disconnect broadcasts `{"type":"presence","event":"leave",
+//! "client_id":..}`. `identify` re-broadcasts `join` with `name` — join
+//! is an upsert keyed by `client_id`. Lagged `changes` subscribers
+//! resync via `/state`.
 //!
 //! # Differences from the Durable Object (MVP)
 //!
@@ -64,16 +87,20 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use futures_util::{SinkExt, StreamExt, stream::SplitSink};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
 use proto::{Manifest, RunOutput, RunRequest};
 use room_core::Room;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
@@ -105,8 +132,34 @@ struct AppState {
     /// room's channel survives between subscribers; messages sent with
     /// zero subscribers are dropped (late joiners resync via `/state`).
     broadcasters: Arc<Mutex<HashMap<String, broadcast::Sender<String>>>>,
+    /// Room name → live WS presence roster and `c{n}` id allocator
+    /// (PT-0009). Entries live for the process so ids never repeat, even
+    /// after a room's roster empties.
+    presence: Arc<Mutex<HashMap<String, RoomPresence>>>,
     packages_dir: PathBuf,
     public_url: Option<String>,
+}
+
+/// Per-room presence state (PT-0009): the session-id allocator plus the
+/// live member set behind `presence`/`presence_state` frames.
+#[derive(Default)]
+struct RoomPresence {
+    /// Next sequence number; the first id issued in a room is `c1`.
+    next: u64,
+    /// Live members: `client_id` → self-declared display name (`None`
+    /// until `identify`). `BTreeMap` keeps roster order deterministic.
+    members: BTreeMap<String, Option<String>>,
+}
+
+/// One roster entry in `presence_state` / `presence` frames. `name` is
+/// omitted until the member sends `identify`.
+#[derive(Debug, Serialize)]
+struct PresenceMember {
+    /// Transport-issued session id (`c{n}` per room).
+    client_id: String,
+    /// Self-declared display name — cosmetic, untrusted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 /// One room: committed [`Room`] state plus live server/UI guest
@@ -116,6 +169,9 @@ struct RoomSession {
     room: Room,
     guests: HashMap<String, SendGuest>,
     packages_dir: PathBuf,
+    /// Highest room time issued so far; [`RoomSession::next_now`] never
+    /// returns less (PT-0009: `now` is monotonic within the scope).
+    now: u64,
 }
 
 /// Runs the axum server until the process exits.
@@ -123,6 +179,7 @@ pub async fn run(args: WebDemoArgs) -> std::io::Result<()> {
     let state = AppState {
         sessions: Arc::new(Mutex::new(HashMap::new())),
         broadcasters: Arc::new(Mutex::new(HashMap::new())),
+        presence: Arc::new(Mutex::new(HashMap::new())),
         packages_dir: args.packages_dir.clone(),
         public_url: args.public_url.clone(),
     };
@@ -165,10 +222,38 @@ async fn room_state(
 async fn room_action(
     State(state): State<AppState>,
     Path((room, app)): Path<(String, String)>,
-    Json(req): Json<RunRequest>,
+    headers: HeaderMap,
+    Json(value): Json<Value>,
 ) -> Response {
+    // Optional self-declared client id: HTTP has no session, so until the
+    // auth layer issues tokens this only namespaces `ctx.id`/`ctx.actor`
+    // when the caller volunteers it (PT-0009 "Identity is not
+    // authentication"). `ctx.now` is always server-stamped below.
+    let declared = headers
+        .get("x-client-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("client_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let mut req: RunRequest = match serde_json::from_value(value) {
+        Ok(req) => req,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, format!("bad RunRequest: {e}")).into_response();
+        }
+    };
     let session_app = app.clone();
     let result = on_session(state.clone(), room.clone(), move |s| {
+        req.ctx.now = s.next_now();
+        if let Some(id) = declared {
+            req.ctx.id = id.clone();
+            req.ctx.actor = id;
+        }
+        // Without a declared id, `ctx.id`/`actor` pass through
+        // self-declared — the documented HTTP-identity gap (PT-0009).
         s.dispatch(&session_app, req)
     })
     .await;
@@ -244,7 +329,20 @@ impl RoomSession {
             room: Room::new(),
             guests: HashMap::new(),
             packages_dir,
+            now: 0,
         }
+    }
+
+    /// Issues the next room time for `ctx.now` stamping (PT-0009):
+    /// server wall-clock milliseconds, clamped so it never goes back
+    /// within the room even if the wall clock does.
+    fn next_now(&mut self) -> u64 {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.now = self.now.max(wall);
+        self.now
     }
 
     /// `GET .../state` → `{rev, trees}`.
@@ -412,6 +510,47 @@ impl AppState {
         }
     }
 
+    /// Registers a new WS connection in `room`'s roster and returns its
+    /// transport-issued `client_id` (`c{n}`) plus the roster snapshot for
+    /// the joiner's `presence_state` frame (PT-0009).
+    fn presence_join(&self, room: &str) -> (String, Vec<PresenceMember>) {
+        let mut map = self.presence.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(room.to_string()).or_default();
+        entry.next += 1;
+        let client_id = format!("c{}", entry.next);
+        entry.members.insert(client_id.clone(), None);
+        let members = entry
+            .members
+            .iter()
+            .map(|(id, name)| PresenceMember {
+                client_id: id.clone(),
+                name: name.clone(),
+            })
+            .collect();
+        (client_id, members)
+    }
+
+    /// Removes `client_id` from `room`'s roster on disconnect. The room's
+    /// `next` counter survives so ids are never reused (PT-0009).
+    fn presence_leave(&self, room: &str, client_id: &str) {
+        let mut map = self.presence.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(room) {
+            entry.members.remove(client_id);
+        }
+    }
+
+    /// Records the self-declared display name from `identify`. No-op when
+    /// the member already left (its socket is closing anyway).
+    fn presence_rename(&self, room: &str, client_id: &str, name: &str) {
+        let mut map = self.presence.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = map
+            .get_mut(room)
+            .and_then(|entry| entry.members.get_mut(client_id))
+        {
+            *slot = Some(name.to_string());
+        }
+    }
+
     /// The package-host base for `hello` `pkg` links: `--public-url` when
     /// given, else `http://{Host}` of the upgrade request.
     fn package_base(&self, headers: &HeaderMap) -> String {
@@ -439,8 +578,9 @@ async fn room_ws(
     ws.on_upgrade(move |socket| ws_session(socket, state, room, base))
 }
 
-/// The only client→server message in the MVP protocol; serde ignores the
-/// `type` tag checked by the caller.
+/// The `{"type":"action","app","req"}` client→server frame; serde
+/// ignores the `type` tag checked by the caller. `{"type":"identify"}`
+/// is handled separately before this decode.
 #[derive(Debug, Deserialize)]
 struct WsAction {
     /// App id the action targets.
@@ -449,26 +589,85 @@ struct WsAction {
     req: RunRequest,
 }
 
+/// Per-connection session identity issued by the transport (PT-0009):
+/// `client_id` is server-assigned (`c{n}` per room) and is the only id
+/// stamped into `ctx.id`; `name` is the self-declared display name from
+/// `identify` — cosmetic, used for presence and as `ctx.actor`, never
+/// as `ctx.id`.
+struct WsIdentity {
+    /// Transport-issued session id for this connection in this room.
+    client_id: String,
+    /// Self-declared display name, `None` until `identify`.
+    name: Option<String>,
+}
+
 /// Queued `changes` frames per room before a slow subscriber starts
 /// missing them (it then resyncs via `/state`).
 const BROADCAST_CAPACITY: usize = 256;
 
-/// One `/rooms/{room}/ws` connection: `hello`, then relay client actions
-/// through the shared dispatch path and forward room broadcasts. Client
-/// messages are handled one at a time — guest execution is serialized by
-/// the session mutex anyway, and the socket is never sent on while the
-/// session lock is held.
+/// One `/rooms/{room}/ws` connection: issue the session id, send `hello`
+/// and the `presence_state` roster snapshot, broadcast `presence` join,
+/// then relay client messages and room broadcasts until the socket dies;
+/// on every exit path the roster entry is removed and `leave` broadcast.
+/// Client messages are handled one at a time — guest execution is
+/// serialized by the session mutex anyway, and the socket is never sent
+/// on while the session lock is held.
 async fn ws_session(socket: WebSocket, state: AppState, room: String, base: String) {
     let mut rx = state.subscribe(&room);
     let (mut sink, mut stream) = socket.split();
+    // PT-0009: the transport issues the session id at connect; the client
+    // never picks or echoes it back — the socket→id mapping is this
+    // function's `identity`.
+    let (client_id, members) = state.presence_join(&room);
+    let mut identity = WsIdentity {
+        client_id,
+        name: None,
+    };
     let hello = json!({
         "type": "hello",
         "room": room,
+        "client_id": identity.client_id,
         "apps": catalog(&state.packages_dir, &base),
     });
-    if !send_json(&mut sink, hello).await {
+    // Roster snapshot for the joiner, then the `join` broadcast queued
+    // for every subscriber (joiner included, per PT-0009).
+    let roster = json!({ "type": "presence_state", "members": members });
+    if !send_json(&mut sink, hello).await || !send_json(&mut sink, roster).await {
+        state.presence_leave(&room, &identity.client_id);
         return;
     }
+    state.broadcast(&room, presence_join_frame(&identity));
+    ws_loop(
+        &mut sink,
+        &mut stream,
+        &state,
+        &room,
+        &mut rx,
+        &mut identity,
+    )
+    .await;
+    state.presence_leave(&room, &identity.client_id);
+    state.broadcast(
+        &room,
+        json!({
+            "type": "presence",
+            "event": "leave",
+            "client_id": identity.client_id,
+        })
+        .to_string(),
+    );
+}
+
+/// The relay loop of [`ws_session`]: forward room broadcasts and handle
+/// inbound client messages until the socket closes.
+async fn ws_loop(
+    sink: &mut SplitSink<WebSocket, Message>,
+    stream: &mut SplitStream<WebSocket>,
+    state: &AppState,
+    room: &str,
+    rx: &mut broadcast::Receiver<String>,
+    identity: &mut WsIdentity,
+) {
     loop {
         // `biased` polls the broadcast queue first: a `changes` frame
         // queued by the previous action is flushed before the next
@@ -476,17 +675,32 @@ async fn ws_session(socket: WebSocket, state: AppState, room: String, base: Stri
         tokio::select! {
             biased;
             bcast = rx.recv() => {
-                if !forward_broadcast(bcast, &mut sink).await {
+                if !forward_broadcast(bcast, sink).await {
                     return;
                 }
             }
             inbound = stream.next() => {
-                if !handle_inbound(inbound, &state, &room, &mut sink).await {
+                if !handle_inbound(inbound, state, room, sink, identity).await {
                     return;
                 }
             }
         }
     }
+}
+
+/// The `presence` join frame for `identity`. `name` is omitted until
+/// `identify` sets it; join is an upsert keyed by `client_id`, so a later
+/// join carrying `name` refines the roster entry (PT-0009).
+fn presence_join_frame(identity: &WsIdentity) -> String {
+    let mut frame = json!({
+        "type": "presence",
+        "event": "join",
+        "client_id": identity.client_id,
+    });
+    if let Some(name) = &identity.name {
+        frame["name"] = json!(name);
+    }
+    frame.to_string()
 }
 
 /// Forwards one room broadcast to the socket. `Lagged` receivers drop the
@@ -511,41 +725,63 @@ async fn handle_inbound(
     state: &AppState,
     room: &str,
     sink: &mut SplitSink<WebSocket, Message>,
+    identity: &mut WsIdentity,
 ) -> bool {
     match event {
-        Some(Ok(Message::Text(text))) => handle_client_msg(text.as_str(), state, room, sink).await,
+        Some(Ok(Message::Text(text))) => {
+            handle_client_msg(text.as_str(), state, room, sink, identity).await
+        }
         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => false,
         Some(Ok(_)) => true,
     }
 }
 
-/// One client text frame. Only `{"type":"action","app","req"}` is part
-/// of the protocol: other JSON gets an `error` frame, a malformed action
-/// gets `action_result` `ok:false` when `app` is at least readable.
+/// One client text frame. `{"type":"action","app","req"}` dispatches
+/// through the shared path with `ctx` re-stamped from the session
+/// (PT-0009); `{"type":"identify","name"}` sets the display name.
+/// Other JSON gets an `error` frame; a malformed action gets
+/// `action_result` `ok:false` when `app` is at least readable.
 async fn handle_client_msg(
     text: &str,
     state: &AppState,
     room: &str,
     sink: &mut SplitSink<WebSocket, Message>,
+    identity: &mut WsIdentity,
 ) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return send_json(sink, json!({ "type": "error", "error": "invalid json" })).await;
     };
-    if value.get("type").and_then(Value::as_str) != Some("action") {
-        return send_json(
-            sink,
-            json!({ "type": "error", "error": "unknown message type" }),
-        )
-        .await;
+    match value.get("type").and_then(Value::as_str) {
+        Some("action") => {}
+        Some("identify") => return handle_identify(&value, state, room, identity, sink).await,
+        _ => {
+            return send_json(
+                sink,
+                json!({ "type": "error", "error": "unknown message type" }),
+            )
+            .await;
+        }
     }
     let action: WsAction = match serde_json::from_value(value.clone()) {
         Ok(a) => a,
         Err(e) => return bad_action(sink, &value, e).await,
     };
-    let WsAction { app, req } = action;
+    let WsAction { app, mut req } = action;
+    // PT-0009 context stamping at the transport edge, before dispatch:
+    // `ctx.id`/`ctx.actor`/`ctx.now` are overwritten from the session and
+    // server time — client claims are discarded. `ctx.role` still passes
+    // through: no auth layer assigns roles yet.
+    let client_id = identity.client_id.clone();
+    let actor = identity
+        .name
+        .clone()
+        .unwrap_or_else(|| identity.client_id.clone());
     // Clone for the 'static closure; `app` stays for the reply frames.
     let session_app = app.clone();
     let result = on_session(state.clone(), room.to_string(), move |s| {
+        req.ctx.id = client_id;
+        req.ctx.actor = actor;
+        req.ctx.now = s.next_now();
         s.dispatch(&session_app, req)
     })
     .await;
@@ -562,6 +798,38 @@ async fn handle_client_msg(
             .await
         }
     }
+}
+
+/// `{"type":"identify","name":..}`: records the self-declared display
+/// name on the session and roster, then re-broadcasts `presence` join
+/// with `name` — join is an upsert keyed by `client_id`, so every
+/// subscriber (sender included) refines the member entry (PT-0009). The
+/// name is cosmetic and untrusted: it feeds presence and `ctx.actor`,
+/// never `ctx.id`.
+async fn handle_identify(
+    value: &Value,
+    state: &AppState,
+    room: &str,
+    identity: &mut WsIdentity,
+    sink: &mut SplitSink<WebSocket, Message>,
+) -> bool {
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| n.chars().take(128).collect::<String>());
+    let Some(name) = name else {
+        return send_json(
+            sink,
+            json!({ "type": "error", "error": "identify needs a non-empty `name`" }),
+        )
+        .await;
+    };
+    identity.name = Some(name.clone());
+    state.presence_rename(room, &identity.client_id, &name);
+    state.broadcast(room, presence_join_frame(identity));
+    true
 }
 
 /// A frame that claimed `type:"action"` but failed to decode: answer
@@ -701,4 +969,22 @@ fn verify_hash(manifest: &Manifest, rel: &str, bytes: &[u8]) -> Result<(), Strin
         return Err(format!("sha256 mismatch for `{rel}`"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PT-0009: `ctx.now` is server room time in ms — wall-clock scale,
+    /// never going back within the room.
+    #[test]
+    fn next_now_is_server_time_and_monotonic() {
+        let mut session = RoomSession::new(PathBuf::new());
+        let first = session.next_now();
+        let second = session.next_now();
+        // ~2001-09 in unix ms; anything near 0 or a small client value
+        // (e.g. the `now: 1` fixtures guests see in tests) fails here.
+        assert!(first > 1_000_000_000_000, "now={first}");
+        assert!(second >= first, "{second} < {first}");
+    }
 }

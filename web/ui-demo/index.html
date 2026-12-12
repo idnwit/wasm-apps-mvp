@@ -65,6 +65,8 @@
   <div class="meta" id="m-mode"></div>
   <div class="meta" id="m-pkg"></div>
   <div class="meta" id="m-room"></div>
+  <div class="meta" id="m-session"></div>
+  <div class="meta" id="m-presence"></div>
   <div class="meta" id="m-artifact"></div>
   <div class="meta" id="m-hash"></div>
 </header>
@@ -115,6 +117,8 @@ let ws = null;
 let wsState = "—";              // — | connecting | connected | closed
 let helloSeen = false;          // hello received on the CURRENT socket
 let everHello = false;          // any socket ever completed hello
+let clientId = null;            // server-issued session id from hello (PT-0009)
+let members = new Map();        // presence roster: client_id -> name|null
 let apps = [];                  // [{id, pkg}] from hello
 let currentApp = null;
 let currentPkg = null;
@@ -145,6 +149,19 @@ function paintStats() {
     `last update — scene nodes: ${L.total} total / ${L.changed} changed` +
     `   | diff mutations: ${L.diff}   | observer mutations: ${obs}\n` +
     `totals — diff mutations: ${stats.totals.diff}   | observer mutations: ${obsTotal}`;
+  document.getElementById("m-session").textContent = `Session: ${clientId || "—"}`;
+  document.getElementById("m-presence").textContent = presenceText();
+}
+
+// Ephemeral roster line (PT-0009): plain textContent — member names are
+// self-declared client input and must not be injected as HTML.
+function presenceText() {
+  if (mode !== "websocket") return "Online: — (no session)";
+  if (!members.size) return "Online: 0";
+  const list = [...members.entries()]
+    .map(([id, name]) => (name ? `${id} (${name})` : id))
+    .join(", ");
+  return `Online: ${members.size} — ${list}`;
 }
 
 // ================= wasm guest plumbing (wasm-app-ui/1 ABI) =================
@@ -226,7 +243,9 @@ async function getState() {
 
 function buildReq(action) {
   // RunRequest body — identical for the HTTP /action endpoint and the
-  // websocket `action` message's `req` field.
+  // websocket `action` message's `req` field. Over WS the server
+  // re-stamps ctx.id/actor/now from the session and discards these
+  // (PT-0009); they only take effect on the HTTP fallback path.
   return {
     ctx: { actor: "user", id: user, role: "user", now: Date.now() },
     action,
@@ -312,9 +331,12 @@ function renderApps() {
 }
 
 // ================= websocket transport =================
-// Wire protocol (frozen):
-//   server -> {"type":"hello","room":..,"apps":[{id,pkg}]}
+// Wire protocol:
+//   server -> {"type":"hello","room":..,"client_id":..,"apps":[{id,pkg}]}
+//   client -> {"type":"identify","name":..}            (display name, after hello)
 //   client -> {"type":"action","app":..,"req":<RunRequest body>}
+//   server -> {"type":"presence_state","members":[{client_id,"name"?}]}
+//   server -> {"type":"presence","event":"join"|"leave","client_id":..,"name"?}
 //   server -> {"type":"changes","app":..,"rev":N,"changes":[{path,op}]}
 //   server -> {"type":"action_result","app":..,"ok":bool,"rev":N,"output"|"error"}
 function wsUrl() {
@@ -346,15 +368,19 @@ function connectWs() {
     let m;
     try { m = JSON.parse(ev.data); } catch (_) { log("ws", "non-JSON frame ignored"); return; }
     switch (m.type) {
-      case "hello":         onHello(m); break;
-      case "changes":       onChanges(m); break;
-      case "action_result": onActionResult(m); break;
-      default:              log("ws", `unknown message type: ${m.type}`);
+      case "hello":          onHello(m); break;
+      case "presence_state": onPresenceState(m); break;
+      case "presence":       onPresence(m); break;
+      case "changes":        onChanges(m); break;
+      case "action_result":  onActionResult(m); break;
+      default:               log("ws", `unknown message type: ${m.type}`);
     }
   };
   sock.onerror = () => { /* onclose always follows */ };
   sock.onclose = (ev) => {
     clearTimeout(helloTimer);
+    clientId = null;
+    members.clear();       // next hello's presence_state repopulates
     if (!everHello) { startHttp(`ws closed before hello (code ${ev.code})`); return; }
     wsState = "closed — retrying";
     paintStats();
@@ -370,8 +396,15 @@ function onHello(m) {
   backoff = 1000;
   mode = "websocket";
   wsState = "connected";
+  clientId = typeof m.client_id === "string" ? m.client_id : null;
   apps = Array.isArray(m.apps) ? m.apps : [];
-  log("hello", `room=${m.room} apps=[${apps.map(a => a.id).join(", ")}]`);
+  log("hello", `room=${m.room} client=${clientId} apps=[${apps.map(a => a.id).join(", ")}]`);
+  if (clientId && user) {
+    // Self-declared display name (PT-0009): the server records it for
+    // presence and re-broadcasts a `presence` join carrying it. The
+    // session id itself is never sent back — the socket implies it.
+    try { ws.send(JSON.stringify({ type: "identify", name: user })); } catch (_) {}
+  }
   renderApps();
   paintStats();
   const known = apps.some(a => a.id === currentApp);
@@ -385,6 +418,28 @@ function onHello(m) {
     // (Re)sync committed state after (re)connect; user selection kept.
     selectApp(currentApp);
   }
+}
+
+// ---- presence (PT-0009): ephemeral roster, never committed state ----
+// presence_state replaces the whole roster (sent once per connect);
+// presence join/leave events upsert/delete by client_id. `join` may
+// arrive twice for one member — the second carries the `identify` name.
+function onPresenceState(m) {
+  members.clear();
+  for (const mem of (m && m.members) || []) {
+    if (mem && typeof mem.client_id === "string") {
+      members.set(mem.client_id, mem.name || null);
+    }
+  }
+  paintStats();
+}
+
+function onPresence(m) {
+  if (!m || typeof m.client_id !== "string") return;
+  if (m.event === "join") members.set(m.client_id, m.name || null);
+  else if (m.event === "leave") members.delete(m.client_id);
+  else { log("ws", `unknown presence event: ${m.event}`); return; }
+  paintStats();
 }
 
 function onActionResult(m) {
