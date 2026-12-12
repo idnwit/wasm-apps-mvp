@@ -1,0 +1,12 @@
+[package]
+name = "host-wasmi"
+description = "WasmHost adapter: runs app guests on the wasmi interpreter (Cloudflare Durable Objects, wasm32-safe)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+app-host.workspace = true
+thiserror.workspace = true
+wasmi.workspace = true

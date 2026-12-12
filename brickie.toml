@@ -1,0 +1,195 @@
+# wasm-apps-mvp — onion architecture, enforced by brickie.
+#
+# Recursive onion (preset: onion): kits are independent bricks at the core,
+# adapters implement their ports, apps are composition roots, bins only boot.
+# Guests are plugins: they may use kits and nothing else — enforced by the
+# absence of any rule that reaches them or lets them reach outward.
+
+# ---- kits (innermost, independent = no I/O, no outer names) ----
+
+[[brick]]
+name = "proto"
+members = ["proto"]
+independent = true
+tags = ["kit"]
+desc = "Wire vocabulary: manifest, run/frame requests, changes, scene nodes"
+
+[[brick]]
+name = "app-abi"
+members = ["app-abi"]
+independent = true
+tags = ["kit"]
+desc = "Guest-side ABI plumbing: in/out pointers and the export macros"
+
+[[brick]]
+name = "app-host"
+members = ["app-host"]
+independent = true
+tags = ["kit"]
+desc = "WasmRuntime port: the contract every wasm host implements"
+
+[[brick]]
+name = "room-core"
+members = ["room-core"]
+independent = true
+tags = ["kit"]
+desc = "Committed room state and dispatch, sans I/O"
+
+# ---- adapters ----
+
+[[group]]
+name = "adapters"
+tags = ["adapter"]
+desc = "Concrete engines and renderers behind kit contracts; peers stay apart"
+
+[[brick]]
+name = "host-wasmtime"
+members = ["host-wasmtime"]
+group = "adapters"
+desc = "WasmRuntime on wasmtime: native hosts, pack, tests"
+
+[[brick]]
+name = "host-wasmi"
+members = ["host-wasmi"]
+group = "adapters"
+desc = "WasmRuntime on wasmi: the Cloudflare workerd interpreter path"
+
+[[brick]]
+name = "ui-gpui"
+members = ["ui-gpui"]
+group = "adapters"
+desc = "Scene renderer on GPUI for the desktop shell"
+
+# ---- guests (plugins) ----
+
+[[group]]
+name = "guests"
+tags = ["guest"]
+desc = "Loadable wasm apps; they see kits only and are never linked by crates"
+
+[[brick]]
+name = "counter-server"
+members = ["counter-server"]
+group = "guests"
+desc = "Counter server guest: describe/run/snapshot/restore"
+
+[[brick]]
+name = "counter-ui"
+members = ["counter-ui"]
+group = "guests"
+desc = "Counter UI guest: frame to scene"
+
+# ---- apps (composition roots) ----
+
+[[group]]
+name = "apps"
+tags = ["app"]
+desc = "Composition roots as libraries: pick adapters, wire, expose run"
+
+[[brick]]
+name = "pack"
+members = ["path:crates/pack/src/lib.rs"]
+group = "apps"
+desc = "Builds guest crates into verified packages"
+
+[[brick]]
+name = "room"
+members = ["room"]
+group = "apps"
+desc = "Worker + Durable Object room: fetches packages, runs guests on wasmi"
+
+[[brick]]
+name = "shell"
+members = ["path:crates/shell/src/lib.rs"]
+group = "apps"
+desc = "Desktop session: loads a package, renders scenes, posts actions"
+
+# ---- bins ----
+
+[[group]]
+name = "bins"
+tags = ["bin"]
+desc = "Executables that boot the process and call an app; nothing else"
+
+[[brick]]
+name = "pack-bin"
+members = ["path:crates/pack/src/main.rs"]
+group = "bins"
+desc = "Boots the pack CLI"
+
+[[brick]]
+name = "shell-bin"
+members = ["path:crates/shell/src/main.rs"]
+group = "bins"
+desc = "Boots the GPUI shell"
+
+# ---- rules ----
+
+[[rule]]
+from = "tag:kit"
+to = "proto"
+reason = "Kits speak the shared wire vocabulary (P1, P2)"
+
+[[rule]]
+from = "tag:kit"
+to = "app-host"
+reason = "Sans-I/O cores take the host port as a parameter (P1, P5)"
+
+[[rule]]
+from = "tag:app"
+to = "tag:adapter"
+reason = "Only apps pick concrete engines and renderers (P8)"
+
+[[rule]]
+from = "tag:bin"
+to = "tag:app"
+reason = "A binary only boots an app (P8)"
+
+# ---- links (the kit-out edges that need them) ----
+
+[[link]]
+from = "room-core"
+to = "proto"
+reason = "Committed trees, changes and frame input use the wire types"
+
+[[link]]
+from = "room-core"
+to = "app-host"
+reason = "Dispatch calls guests through the WasmInstance port"
+
+[[link]]
+from = "apps"
+to = "adapters"
+reason = "Apps wire the concrete engines and renderers"
+
+[[link]]
+from = "bins"
+to = "apps"
+reason = "Each binary runs its app"
+
+# ---- complexity: tightens outward ----
+
+[[complexity]]
+bricks = "tag:kit"
+cognitive = 15
+nesting = 4
+
+[[complexity]]
+bricks = "tag:guest"
+cognitive = 10
+nesting = 3
+
+[[complexity]]
+bricks = "tag:adapter"
+cognitive = 8
+nesting = 3
+
+[[complexity]]
+bricks = "tag:app"
+cognitive = 8
+nesting = 4
+
+[[complexity]]
+bricks = "tag:bin"
+cognitive = 3
+lines = 20

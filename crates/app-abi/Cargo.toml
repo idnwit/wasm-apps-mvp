@@ -1,0 +1,9 @@
+[package]
+name = "app-abi"
+description = "Guest-side plumbing for the wasm app ABI: linear-memory buffers and the export macros."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

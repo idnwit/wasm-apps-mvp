@@ -1,0 +1,28 @@
+[package]
+name = "shell"
+description = "Desktop shell: GPUI window that loads a wasm app package by URL and talks to the room worker."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "shell"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+app-host.workspace = true
+clap.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+host-wasmtime.workspace = true
+proto.workspace = true
+room-core.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ui-gpui.workspace = true
+ureq = { workspace = true, features = ["json"] }

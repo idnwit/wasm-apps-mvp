@@ -1,0 +1,10 @@
+[package]
+name = "app-host"
+description = "WasmHost port: the runtime contract every wasm app host implements (wasmtime, wasmi, JS bridge)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true

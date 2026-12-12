@@ -1,0 +1,15 @@
+name = "wasm-apps-room"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-12-01"
+
+[durable_objects]
+bindings = [
+  { name = "ROOM", class_name = "RoomDO" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomDO"]
+
+[vars]
+PACKAGE_BASE = "http://localhost:8124"

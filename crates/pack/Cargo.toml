@@ -1,0 +1,24 @@
+[package]
+name = "pack"
+description = "Build wasm app guests into verified packages (server.wasm + ui.wasm + manifest.json)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "pack"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+app-host.workspace = true
+clap.workspace = true
+host-wasmtime.workspace = true
+proto.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

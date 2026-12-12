@@ -1,0 +1,7 @@
+/target
+/dist
+/store
+/.local-evidence
+/.brickie
+**/.wrangler
+**/build

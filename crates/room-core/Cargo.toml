@@ -1,0 +1,14 @@
+[package]
+name = "room-core"
+description = "Sans-I/O room state: committed tree maps, change application, snapshot orchestration over the WasmHost port."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+app-host.workspace = true
+proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "room"
+description = "Cloudflare Worker + Durable Object room runtime: loads app packages by URL, runs guests on wasmi."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+app-host.workspace = true
+host-wasmi.workspace = true
+js-sys = "0.3"
+proto.workspace = true
+room-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+url = "2"
+worker.workspace = true
