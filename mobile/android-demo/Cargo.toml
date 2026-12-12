@@ -13,35 +13,51 @@ path = "src/lib.rs"
 crate-type = ["cdylib"]
 
 # GPUI's Android backend exists only on the upstream draft PR
-# zed-industries/gpui#330 (theoparis/android). The crates below pin our fork
-# idnwit/gpui@android-gl-backend — theoparis/android plus a GL-only wgpu
-# backend fix for Android (Vulkan surface claim blocks the GL fallback).
-# `ui-gpui`'s crates.io `gpui` dep is redirected to the same source via
-# [patch] so there is exactly one gpui in the tree.
+# zed-industries/gpui#330 (theoparis/android). The crates below pin that
+# branch; `ui-gpui`'s crates.io `gpui` dep is redirected to the same source
+# via [patch] so there is exactly one gpui in the tree.
+#
+# NOTE: theoparis/android enables both wgpu VULKAN and GL backends on
+# Android. The Vulkan adapter claims the ANativeWindow then fails surface
+# configuration, which makes the GL fallback fail with EGL_BAD_ALLOC and
+# the app renders black. We vendor gpui_renderer_wgpu (see vendor/ and the
+# [patch] tables below) with a GL-only wgpu backend on Android — same fix
+# as the retired idnwit/gpui fork, without forking the repo.
+# TODO: drop the vendored patch once upstream fixes backend selection.
+# Runtime env-var alternatives (VK_ICD_FILENAMES/VK_DRIVER_FILES,
+# WGPU_BACKEND) were tried and do not work: Android's Vulkan loader
+# discovers drivers via the HAL, not ICD manifests, and GPUI never calls
+# InstanceDescriptor::with_env().
 [dependencies]
-gpui = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_platform = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_platform_android = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-ui-gpui = { path = "../../crates/ui-gpui" }
-proto = { path = "../../crates/proto" }
+gpui = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_platform = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_platform_android = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+ui-gpui = { path = "../../crates/adapters/ui-gpui" }
+proto = { path = "../../crates/kits/proto" }
 serde_json = "1"
 
 [patch.crates-io]
-gpui = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui-macros = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_derive_refineable = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_http_client = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_platform = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_platform_apple = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_platform_ios = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_platform_linux = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_platform_macos = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_platform_web = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_platform_windows = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_refineable = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_renderer_d3d11 = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_renderer_wgpu = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_scheduler = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_shared_string = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_sum_tree = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
-gpui_util = { git = "https://github.com/idnwit/gpui", rev = "968cf1164591473909f9074ff229dc7de83c6b2a" }
+gpui = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui-macros = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_derive_refineable = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_http_client = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_platform = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_platform_apple = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_platform_ios = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_platform_linux = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_platform_macos = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_platform_web = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_platform_windows = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_refineable = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_renderer_d3d11 = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
+gpui_scheduler = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_shared_string = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_sum_tree = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+gpui_util = { git = "https://github.com/theoparis/gpui", branch = "theoparis/android" }
+
+# The git `gpui`/`gpui_platform*` crates depend on `gpui_renderer_wgpu`
+# through path deps inside their own repo, so they resolve to the git
+# source above — patch that source too or the vendored fix would not apply.
+[patch."https://github.com/theoparis/gpui"]
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
