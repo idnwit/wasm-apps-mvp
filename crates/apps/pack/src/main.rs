@@ -47,17 +47,29 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if args.index {
-        let base_url = args
-            .base_url
-            .context("--base-url (or PACK_BASE_URL) is required with --index")?;
-        let index = pack::write_index(&pack::IndexArgs {
-            packages_dir: args.packages_dir.unwrap_or(args.out),
-            base_url,
-            out: args.catalog_out,
-        })?;
-        println!("wrote catalog: {} entries", index.entries.len());
-        return Ok(());
+        index_mode(args)
+    } else {
+        pack_mode(args)
     }
+}
+
+/// `--index` mode: scan the packages dir and write the PT-0007
+/// `index.json` catalog.
+fn index_mode(args: Args) -> anyhow::Result<()> {
+    let base_url = args
+        .base_url
+        .context("--base-url (or PACK_BASE_URL) is required with --index")?;
+    let index = pack::write_index(&pack::IndexArgs {
+        packages_dir: args.packages_dir.unwrap_or(args.out),
+        base_url,
+        out: args.catalog_out,
+    })?;
+    println!("wrote catalog: {} entries", index.entries.len());
+    Ok(())
+}
+
+/// Default mode: build and package the app.
+fn pack_mode(args: Args) -> anyhow::Result<()> {
     // clap enforces `--app` without `--index`; `context` keeps this panic-free.
     let app = args.app.context("--app (or PACK_APP) is required")?;
     let manifest = pack::run(&pack::PackArgs { app, out: args.out })?;

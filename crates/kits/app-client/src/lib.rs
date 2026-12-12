@@ -339,34 +339,46 @@ impl ScopeClient {
         }
 
         if domain == ROOM_DOMAIN {
-            for change in changes {
-                let Some(app) = registry_app(&change.path) else {
-                    continue;
-                };
-                match &change.op {
-                    ChangeOp::Set(value) => {
-                        events.push(DomainEvent::Installed {
-                            app: app.to_owned(),
-                            pkg: pkg_string(value),
-                        });
-                        if !self.apps.contains_key(app) {
-                            events.push(DomainEvent::NeedsState {
-                                domain: app.to_owned(),
-                            });
-                        }
-                    }
-                    ChangeOp::Delete => {
-                        self.apps.remove(app);
-                        events.push(DomainEvent::Uninstalled {
-                            app: app.to_owned(),
-                        });
-                    }
-                }
-            }
-            self.room.apply(changes, rev);
+            events.extend(self.apply_room_changes(changes, rev));
         } else {
             self.ensure_app(domain).apply_changes(changes, rev);
         }
+        events
+    }
+
+    /// The [`ROOM_DOMAIN`] half of [`Self::apply_domain_changes`]: scans
+    /// `changes` for `apps/{id}` registry paths — a `set` emits
+    /// [`DomainEvent::Installed`] (plus [`DomainEvent::NeedsState`] when
+    /// the app has no mirror yet), a `delete` drops that app's mirror
+    /// and emits [`DomainEvent::Uninstalled`] — then folds the delta
+    /// into the room mirror.
+    fn apply_room_changes(&mut self, changes: &[Change], rev: u64) -> Vec<DomainEvent> {
+        let mut events = Vec::new();
+        for change in changes {
+            let Some(app) = registry_app(&change.path) else {
+                continue;
+            };
+            match &change.op {
+                ChangeOp::Set(value) => {
+                    events.push(DomainEvent::Installed {
+                        app: app.to_owned(),
+                        pkg: pkg_string(value),
+                    });
+                    if !self.apps.contains_key(app) {
+                        events.push(DomainEvent::NeedsState {
+                            domain: app.to_owned(),
+                        });
+                    }
+                }
+                ChangeOp::Delete => {
+                    self.apps.remove(app);
+                    events.push(DomainEvent::Uninstalled {
+                        app: app.to_owned(),
+                    });
+                }
+            }
+        }
+        self.room.apply(changes, rev);
         events
     }
 
@@ -784,6 +796,17 @@ mod tests {
     }
 
     #[test]
+    fn domain_mirror_set_state_replaces_trees_and_rev() {
+        let mut mirror = DomainMirror::default();
+        let mut trees = BTreeMap::new();
+        trees.insert("count".to_string(), serde_json::json!(4));
+        mirror.set_state(trees, 7);
+        assert_eq!(mirror.rev(), 7);
+        assert_eq!(mirror.trees().get("count"), Some(&serde_json::json!(4)));
+        assert_eq!(mirror.trees().len(), 1);
+    }
+
+    #[test]
     fn action_response_ok_applies_changes() {
         let mut client = AppClient::new("ann");
         let outcome = client
@@ -825,6 +848,13 @@ mod tests {
     }
 
     // ---- ScopeClient: PT-0008 multi-domain ----
+
+    #[test]
+    fn scope_accessors_return_room_id_and_user() {
+        let scope = ScopeClient::new("r1", "ann");
+        assert_eq!(scope.scope(), "r1");
+        assert_eq!(scope.user(), "ann");
+    }
 
     #[test]
     fn scope_folds_deltas_into_their_own_domain() {
