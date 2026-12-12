@@ -43,7 +43,7 @@ pub struct Manifest {
     pub id: String,
     /// ABI of `server.wasm` ([`SERVER_ABI`]).
     pub abi: String,
-    /// Package format version.
+    /// App version reported by the guest's `describe` output.
     pub version: u32,
     /// `path -> sha256 hex` for every file in the package.
     pub files: BTreeMap<String, String>,
