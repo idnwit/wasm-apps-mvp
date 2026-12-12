@@ -27,9 +27,14 @@ guests → apps → bins); `brickie check` reports 0 errors.
 The `room` worker and `web-demo` mirror the same API:
 
 - `GET  /health`
-- `GET  /apps` (web-demo only) → package catalog
+- `GET  /apps` (web-demo only) → `{"apps":[{id,pkg,source}]}` package catalog
+  (`source` is `"local"` for the `--packages-dir` scan, `"registry"` for
+  the PT-0007 `index.json`)
 - `GET  /rooms/{room}/state` → managed room domain `{rev, trees}` (PT-0008)
-- `POST /rooms/{room}/apps` body `{"app","pkg"?}` → install into the managed domain
+- `POST /rooms/{room}/apps` body `{"app","pkg"?}` → install into the managed domain;
+  `pkg` defaults to `{public-base}/{app}` locally or the registry entry's
+  `pkg_base` when `--registry-url` is set (it is the client-facing link —
+  guests always resolve the package by app id via the active source)
 - `DELETE /rooms/{room}/apps/{app}` → uninstall (drops app state)
 - `GET  /rooms/{room}/apps/{app}/state` → `{rev, trees}`
 - `POST /rooms/{room}/apps/{app}/action` (RunRequest JSON) → output + `rev`
@@ -54,6 +59,10 @@ The `room` worker and `web-demo` mirror the same API:
   GL-only patch
 - `brickie check` clean; workspace fmt / clippy / test / wasm32 build all
   pass
+- PT-0007 static package registry live at
+  `https://idnwit.github.io/wasm-apps-mvp` (`index.json` + `apps/<id>/`),
+  published by `.github/workflows/deploy-pages.yml`; `web-demo
+  --registry-url` and the room DO's `PACKAGE_BASE` default consume it
 
 **Not done (MVP gaps)**
 
@@ -91,6 +100,12 @@ cargo run -p pack -- --app counter --out dist
 #    in-memory state) on http://127.0.0.1:8080
 cargo run -p web-demo -- --packages-dir dist
 
+# 2b. Or consume the live PT-0007 registry instead of a local dist/:
+#     catalog = {registry}/index.json (fetched per call), guests load
+#     {pkg_base}/manifest.json + artifacts over HTTP, sha256-verified.
+#     --packages-dir still serves dist/ statically either way.
+cargo run -p web-demo -- --registry-url https://idnwit.github.io/wasm-apps-mvp
+
 # 3. Smoke the room API
 curl localhost:8080/health
 scripts/e2e-room.sh http://localhost:8080   # action -> state -> denied action -> frame
@@ -110,3 +125,21 @@ Full Cloudflare path (needs `worker-build` + `npx wrangler@4`):
 ```bash
 web/cloudflare-durableobject/demo.sh
 ```
+
+### Package sources (PT-0007)
+
+Packages come from one of two sources, selected per server:
+
+- **Local** (default): `web-demo --packages-dir dist` scans the directory
+  for the catalog and reads guest files off disk. The room DO's
+  `PACKAGE_BASE` var points at a `web-demo --static-only` host in local
+  dev (`wrangler.toml`, `demo.sh`).
+- **Registry**: `web-demo --registry-url <base>` (env
+  `WEB_DEMO_REGISTRY_URL`) fetches `<base>/index.json` for the catalog
+  on every `GET /apps` and WS `hello`, resolves each app's `pkg_base`,
+  and fetches `manifest.json` + wasm artifacts over HTTP with the same
+  sha256 verification as the room DO. The live registry is
+  `https://idnwit.github.io/wasm-apps-mvp` (published by
+  `deploy-pages.yml`); the room DO's `PACKAGE_BASE` default is already
+  pointed at its `apps/` prefix, so a deployed worker without the var
+  consumes the registry too.

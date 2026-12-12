@@ -18,7 +18,7 @@
 //!   registry record, guest instances and the app domain (state loss — PT-0008 MVP)
 //! - `GET  /rooms/{room}/apps/{app}/state`  → `{rev, trees}`
 //! - `POST /rooms/{room}/apps/{app}/action` body [`RunRequest`] → `RunOutput` + `rev`
-//! - `GET  /rooms/{room}/apps/{app}/frame?user=&now=` → [`Scene`] JSON
+//! - `GET  /rooms/{room}/apps/{app}/frame?user=&now=` → [`proto::Scene`] JSON
 //!
 //! Guests load lazily on first use and are cached for the DO's lifetime;
 //! committed state persists in DO storage and is restored into fresh guest
@@ -36,7 +36,13 @@ use std::rc::Rc;
 use worker::*;
 
 const STATE_KEY: &str = "room";
-const DEFAULT_PACKAGE_BASE: &str = "http://localhost:8123";
+/// Fallback package base when `PACKAGE_BASE` is unset: the PT-0007
+/// static registry's `apps/` prefix on GitHub Pages, so
+/// `{base}/{app}/manifest.json` resolves `apps/<id>/manifest.json` and
+/// install's default `pkg` is the index entry's `pkg_base`. Local dev
+/// still sets `PACKAGE_BASE` (wrangler.toml / `demo.sh`) to the
+/// `web-demo --static-only` host.
+const DEFAULT_PACKAGE_BASE: &str = "https://idnwit.github.io/wasm-apps-mvp/apps";
 
 /// Demo-permissive CORS for local development: the ui-demo page runs on a
 /// different origin (e.g. a python http.server) and must reach the room

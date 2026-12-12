@@ -3,6 +3,7 @@
 //! ```text
 //! web-demo --addr 127.0.0.1:8080 --packages-dir dist
 //! web-demo --static-only --packages-dir dist --addr 127.0.0.1:8123
+//! web-demo --registry-url https://idnwit.github.io/wasm-apps-mvp
 //! ```
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -31,6 +32,12 @@ struct Args {
     /// (e.g. `http://localhost:8099`). Default: `http://` + request Host.
     #[arg(long, env = "WEB_DEMO_PUBLIC")]
     public_url: Option<String>,
+    /// PT-0007 static registry base URL (e.g.
+    /// `https://idnwit.github.io/wasm-apps-mvp`): catalog comes from
+    /// `{url}/index.json` and guests load packages over HTTP instead of
+    /// from `--packages-dir`.
+    #[arg(long, env = "WEB_DEMO_REGISTRY_URL")]
+    registry_url: Option<String>,
 }
 
 #[tokio::main]
@@ -41,6 +48,7 @@ async fn main() -> anyhow::Result<()> {
         packages_dir: args.packages_dir,
         static_only: args.static_only,
         public_url: args.public_url,
+        registry_url: args.registry_url,
     })
     .await?;
     Ok(())

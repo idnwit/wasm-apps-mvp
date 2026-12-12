@@ -13,11 +13,12 @@
 //! # HTTP API (same as the room worker)
 //!
 //! - `GET  /health`                              → `ok`
-//! - `GET  /apps`                                → `{"apps":[{id,pkg}]}` catalog
+//! - `GET  /apps`                                → `{"apps":[{id,pkg,source}]}` catalog
 //! - `GET  /rooms/{room}/state`                  → room-domain `{rev, trees}` (PT-0008)
 //! - `POST /rooms/{room}/apps`                   body `{"app","pkg"?}` → install into
 //!   the managed room domain; `{rev, changes}` back, deltas broadcast as
-//!   `changes{domain:"room"}`. `pkg` defaults to `{public-base}/{app}`;
+//!   `changes{domain:"room"}`. `pkg` defaults to `{public-base}/{app}`
+//!   locally or the registry entry's `pkg_base` with `--registry-url`;
 //!   the package is verified (manifest + sha256) before commit — guest
 //!   instantiation stays lazy.
 //! - `DELETE /rooms/{room}/apps/{app}`           → uninstall: removes the
@@ -34,10 +35,13 @@
 //! # WebSocket delta-sync + presence (`/rooms/{room}/ws`)
 //!
 //! On connect the transport issues a session id and the server sends
-//! `{"type":"hello","room":..,"client_id":"c1","room_rev":N,"apps":[{"id":..,"pkg":..}]}`
-//! where `apps` is the package catalog scanned fresh from
-//! `--packages-dir` (every subdirectory with a `manifest.json`, sorted by
-//! `id`; `pkg` is `{public-base}/{id}`) and `room_rev` is the managed
+//! `{"type":"hello","room":..,"client_id":"c1","room_rev":N,"apps":[{"id":..,"pkg":..,"source":..}]}`
+//! where `apps` is the package catalog fetched fresh per connect — a
+//! `--packages-dir` filesystem scan by default (every subdirectory with
+//! a `manifest.json`, sorted by `id`; `pkg` is `{public-base}/{id}`,
+//! `source:"local"`), or the PT-0007 registry's `index.json` when
+//! `--registry-url` is set (`pkg` is the entry's `pkg_base`,
+//! `source:"registry"`) — and `room_rev` is the managed
 //! room domain's revision (PT-0008) so a reconnecting client can skip the
 //! `GET /rooms/{room}/state` refetch when it already holds that rev.
 //! `client_id` is `c{n}` per room, issued once per connection — the
@@ -76,9 +80,11 @@
 //!
 //! # Differences from the Durable Object (MVP)
 //!
-//! - Guests load from the **filesystem** (`--packages-dir`), not over
-//!   HTTP — same trust boundary (manifest sha256 is still verified),
-//!   simpler for a local demo.
+//! - Guests load from the **filesystem** (`--packages-dir`) by default,
+//!   or over **HTTP** from a PT-0007 static registry (`--registry-url`:
+//!   catalog = `{url}/index.json` fetched per call, guests fetch
+//!   `{pkg_base}/manifest.json` + artifacts — the same fetch-by-URL path
+//!   the room DO uses). Either way the manifest sha256 is verified.
 //! - Committed state is **in-memory only**: no persistence across
 //!   restarts (the DO writes to storage).
 //! - `--static-only` serves just the package host, for pairing with the
@@ -135,6 +141,25 @@ pub struct WebDemoArgs {
     /// (e.g. `http://localhost:8099`). `None` derives `http://{Host}`
     /// from each upgrade request.
     pub public_url: Option<String>,
+    /// PT-0007 static registry base URL (e.g.
+    /// `https://idnwit.github.io/wasm-apps-mvp`): when set, the catalog
+    /// comes from `{url}/index.json` and guests load packages over HTTP
+    /// instead of from `packages_dir`.
+    pub registry_url: Option<String>,
+}
+
+/// Where the package catalog and guest bytes come from. Local mode is
+/// the default; registry mode is the PT-0007 consume path — both are
+/// additive: `--packages-dir` still serves `dist/` statically either way.
+#[derive(Clone)]
+enum PackageSource {
+    /// `--packages-dir`: `catalog` scans the directory per call and
+    /// guests read `manifest.json`/wasm files off the filesystem.
+    Local(PathBuf),
+    /// `--registry-url`: `catalog` fetches `{url}/index.json` per call
+    /// and guests fetch `{pkg_base}/manifest.json` + artifacts over
+    /// HTTP — the same fetch-by-URL path the room DO uses.
+    Registry(String),
 }
 
 /// Shared server state: lazily created per-room sessions, per-room
@@ -152,7 +177,7 @@ struct AppState {
     /// (PT-0009). Entries live for the process so ids never repeat, even
     /// after a room's roster empties.
     presence: Arc<Mutex<HashMap<String, RoomPresence>>>,
-    packages_dir: PathBuf,
+    source: PackageSource,
     public_url: Option<String>,
 }
 
@@ -184,7 +209,7 @@ struct PresenceMember {
 struct RoomSession {
     room: Room,
     guests: HashMap<String, SendGuest>,
-    packages_dir: PathBuf,
+    source: PackageSource,
     /// Highest room time issued so far; [`RoomSession::next_now`] never
     /// returns less (PT-0009: `now` is monotonic within the scope).
     now: u64,
@@ -196,7 +221,10 @@ pub async fn run(args: WebDemoArgs) -> std::io::Result<()> {
         sessions: Arc::new(Mutex::new(HashMap::new())),
         broadcasters: Arc::new(Mutex::new(HashMap::new())),
         presence: Arc::new(Mutex::new(HashMap::new())),
-        packages_dir: args.packages_dir.clone(),
+        source: match &args.registry_url {
+            Some(url) => PackageSource::Registry(url.trim_end_matches('/').to_string()),
+            None => PackageSource::Local(args.packages_dir.clone()),
+        },
         public_url: args.public_url.clone(),
     };
     let mut app: Router<AppState> = Router::new()
@@ -222,13 +250,15 @@ pub async fn run(args: WebDemoArgs) -> std::io::Result<()> {
     axum::serve(listener, app.with_state(state)).await
 }
 
-/// `GET /apps` → `{"apps":[{id,pkg}]}`: the package catalog as plain
-/// JSON — the HTTP-only counterpart of the WS `hello` apps array, for
-/// clients that cannot (or choose not to) open a socket. `pkg` links
-/// resolve like `hello`'s: `--public-url` or the request's Host header.
+/// `GET /apps` → `{"apps":[{id,pkg,source}]}`: the package catalog as
+/// plain JSON — the HTTP-only counterpart of the WS `hello` apps array,
+/// for clients that cannot (or choose not to) open a socket. `pkg`
+/// links resolve like `hello`'s: the registry entry's `pkg_base` in
+/// registry mode, else `--public-url` or the request's Host header.
 async fn apps_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let base = state.package_base(&headers);
-    respond_json(Ok(json!({ "apps": catalog(&state.packages_dir, &base) })))
+    let apps = catalog_apps(&state, &base).await;
+    respond_json(Ok(json!({ "apps": apps })))
 }
 
 /// `GET /rooms/{room}/state` → the managed room domain's `{rev, trees}`
@@ -241,13 +271,16 @@ async fn room_domain_state(State(state): State<AppState>, Path(room): Path<Strin
 
 /// `POST /rooms/{room}/apps` body — install request (PT-0008). `pkg` is
 /// the package base URL recorded in the managed domain; absent, it
-/// defaults to `{public-base}/{app}` like the catalog's `pkg` links.
+/// defaults to `{public-base}/{app}` locally or the registry entry's
+/// `pkg_base` with `--registry-url` (PT-0007). Either way it is the
+/// link handed to clients — guests load keyed by app id (MVP).
 #[derive(Debug, Deserialize)]
 struct InstallBody {
     /// App id: a single path segment, not the reserved `"room"` domain.
     app: String,
     /// Package base URL override; informational for clients — guests
-    /// still load from `--packages-dir` keyed by app id (MVP).
+    /// still resolve the package by app id via the active
+    /// [`PackageSource`] (MVP).
     pkg: Option<String>,
 }
 
@@ -263,7 +296,13 @@ async fn room_install(
     Json(body): Json<InstallBody>,
 ) -> Response {
     let InstallBody { app, pkg } = body;
-    let pkg = pkg.unwrap_or_else(|| format!("{}/{app}", state.package_base(&headers)));
+    let pkg = match pkg {
+        Some(pkg) => pkg,
+        None => match state.default_pkg(&headers, &app).await {
+            Ok(pkg) => pkg,
+            Err(err) => return err.into_response(),
+        },
+    };
     let result = on_session(state.clone(), room.clone(), move |s| s.install(&app, &pkg)).await;
     match result {
         Ok(m) => {
@@ -390,7 +429,7 @@ where
         })?;
         let session = sessions
             .entry(room)
-            .or_insert_with(|| RoomSession::new(state.packages_dir.clone()));
+            .or_insert_with(|| RoomSession::new(state.source.clone()));
         f(session)
     })
     .await
@@ -403,11 +442,11 @@ where
 }
 
 impl RoomSession {
-    fn new(packages_dir: PathBuf) -> Self {
+    fn new(source: PackageSource) -> Self {
         Self {
             room: Room::new(),
             guests: HashMap::new(),
-            packages_dir,
+            source,
             now: 0,
         }
     }
@@ -480,33 +519,15 @@ impl RoomSession {
         Ok(u)
     }
 
-    /// Eager package check for install (PT-0008): parses the manifest and
-    /// verifies the sha256 of the wasm files the guests will load —
-    /// `server.wasm` always, `ui/ui.wasm` when present or declared — the
-    /// same checks [`RoomSession::ensure_guest`] runs lazily, so a broken
-    /// package fails before it reaches the managed domain.
+    /// Eager package check for install (PT-0008): loads the package
+    /// through the active [`PackageSource`] and verifies the sha256 of
+    /// every served wasm file — `server.wasm` always, `ui/ui.wasm` when
+    /// present or declared — the same checks [`RoomSession::ensure_guest`]
+    /// runs lazily, so a broken package fails before it reaches the
+    /// managed domain.
     fn verify_package(&self, app: &str) -> Result<(), (StatusCode, String)> {
-        let dir = self.app_dir(app)?;
-        let err = |m: String| (StatusCode::BAD_GATEWAY, format!("package: {m}"));
-        let manifest: Manifest = serde_json::from_slice(
-            &std::fs::read(dir.join("manifest.json"))
-                .map_err(|e| (StatusCode::NOT_FOUND, format!("package manifest: {e}")))?,
-        )
-        .map_err(|e| err(format!("manifest: {e}")))?;
-        let server = std::fs::read(dir.join("server.wasm"))
-            .map_err(|e| (StatusCode::NOT_FOUND, format!("package server.wasm: {e}")))?;
-        verify_hash(&manifest, "server.wasm", &server).map_err(err)?;
-        let ui_path = dir.join("ui").join("ui.wasm");
-        match std::fs::read(&ui_path) {
-            Ok(ui) => verify_hash(&manifest, "ui/ui.wasm", &ui).map_err(err)?,
-            // A manifest-declared but missing ui.wasm is a broken package;
-            // neither declared nor present means a server-only app.
-            Err(e) if manifest.files.contains_key("ui/ui.wasm") => {
-                return Err((StatusCode::NOT_FOUND, format!("package ui/ui.wasm: {e}")));
-            }
-            Err(_) => {}
-        }
-        Ok(())
+        let pkg = self.load_package(app)?;
+        verify_loaded(&pkg).map_err(|m| (StatusCode::BAD_GATEWAY, format!("package: {m}")))
     }
 
     /// Runs `req` through `app`'s server guest: the single code path both
@@ -554,9 +575,10 @@ impl RoomSession {
     }
 
     /// Loads `app`'s server (`ui == false`) or UI (`ui == true`) guest if
-    /// not already cached: reads the package from the filesystem, verifies
-    /// sha256 against the manifest, instantiates on wasmtime and restores
-    /// committed state. Mirrors the DO's `ensure_guest`.
+    /// not already cached: loads the package through the active
+    /// [`PackageSource`], verifies sha256 against the manifest,
+    /// instantiates on wasmtime and restores committed state. Mirrors
+    /// the DO's `ensure_guest`.
     fn ensure_guest(&mut self, app: &str, ui: bool) -> Result<(), (StatusCode, String)> {
         // PT-0008: `room` is the managed domain's sync id — a guest domain
         // under it would fold into the wrong client mirror.
@@ -571,22 +593,12 @@ impl RoomSession {
             return Ok(());
         }
         let err = |m: String| (StatusCode::BAD_GATEWAY, format!("load guest: {m}"));
-        let dir = self.app_dir(app)?;
-        let manifest: Manifest = serde_json::from_slice(
-            &std::fs::read(dir.join("manifest.json"))
-                .map_err(|e| err(format!("read manifest: {e}")))?,
-        )
-        .map_err(|e| err(format!("parse manifest: {e}")))?;
-        let (rel, wasm_path) = if ui {
-            ("ui/ui.wasm", dir.join("ui").join("ui.wasm"))
-        } else {
-            ("server.wasm", dir.join("server.wasm"))
-        };
-        let wasm = std::fs::read(&wasm_path).map_err(|e| err(format!("read {rel}: {e}")))?;
-        verify_hash(&manifest, rel, &wasm).map_err(err)?;
+        let pkg = self.load_package(app)?;
+        let (rel, wasm) = guest_wasm(&pkg, ui).map_err(err)?;
+        verify_hash(&pkg.manifest, rel, wasm).map_err(err)?;
         let mut rt = host_wasmtime::Wasmtime::new().map_err(|e| err(e.to_string()))?;
         let mut inst = rt
-            .instantiate(&wasm, &Limits::default())
+            .instantiate(wasm, &Limits::default())
             .map_err(|e| err(e.to_string()))?;
         if !ui {
             // Only server guests hold state: UI guests are pure frame
@@ -600,15 +612,138 @@ impl RoomSession {
         Ok(())
     }
 
-    /// `<packages_dir>/<app>`; accepts only a single normal path component
-    /// so `..` cannot escape the package root.
-    fn app_dir(&self, app: &str) -> Result<PathBuf, (StatusCode, String)> {
-        if valid_app_id(app) {
-            Ok(self.packages_dir.join(app))
-        } else {
-            Err((StatusCode::BAD_REQUEST, format!("bad app id `{app}`")))
+    /// Loads `app`'s manifest plus `server.wasm` (required) and
+    /// `ui/ui.wasm` (optional — `None` when not served) through the
+    /// active [`PackageSource`]. Hash verification is left to the
+    /// callers so each checks exactly the files it needs.
+    fn load_package(&self, app: &str) -> Result<LoadedPackage, (StatusCode, String)> {
+        match self.package_location(app)? {
+            PackageLocation::Dir(dir) => load_local_package(&dir),
+            PackageLocation::Url(base) => load_remote_package(&base),
         }
     }
+
+    /// Resolves where `app`'s package bytes come from. `app` must be a
+    /// single normal path component either way — it becomes a directory
+    /// name locally and an index lookup key (recorded at `apps/{app}`
+    /// in the managed domain) in registry mode.
+    fn package_location(&self, app: &str) -> Result<PackageLocation, (StatusCode, String)> {
+        if !valid_app_id(app) {
+            return Err((StatusCode::BAD_REQUEST, format!("bad app id `{app}`")));
+        }
+        match &self.source {
+            PackageSource::Local(dir) => Ok(PackageLocation::Dir(dir.join(app))),
+            PackageSource::Registry(url) => {
+                // The index is a hint, not trust (PT-0007): a stale or
+                // wrong entry only makes the fetch fail or point at
+                // another package — sha256 verify still gates loading.
+                // Guests are cached, so this runs once per app per room.
+                let index = fetch_index(url)
+                    .map_err(|e| (StatusCode::BAD_GATEWAY, format!("registry index: {e}")))?;
+                index
+                    .entries
+                    .iter()
+                    .find(|e| e.id == app)
+                    .map(|e| PackageLocation::Url(e.pkg_base.trim_end_matches('/').to_string()))
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::NOT_FOUND,
+                            format!("app `{app}` not in registry index"),
+                        )
+                    })
+            }
+        }
+    }
+}
+
+/// One app's package bytes however [`PackageSource`] provides them.
+struct LoadedPackage {
+    /// Parsed `manifest.json`.
+    manifest: Manifest,
+    /// `server.wasm` — always required.
+    server: Vec<u8>,
+    /// `ui/ui.wasm` — `None` when the package does not serve one.
+    ui: Option<Vec<u8>>,
+}
+
+/// Resolved package location for one app id.
+enum PackageLocation {
+    /// `<packages-dir>/<app>` — local mode.
+    Dir(PathBuf),
+    /// `pkg_base` URL from the registry index — registry mode; package
+    /// files resolve at `{pkg_base}/manifest.json`, `{pkg_base}/server.wasm`
+    /// and `{pkg_base}/ui/ui.wasm`.
+    Url(String),
+}
+
+/// Reads `<dir>/{manifest.json,server.wasm,ui/ui.wasm}`. A missing
+/// `ui/ui.wasm` is `None`, not an error — `verify_loaded` and
+/// `ensure_guest` judge it against the manifest.
+fn load_local_package(dir: &FsPath) -> Result<LoadedPackage, (StatusCode, String)> {
+    let missing = |m: String| (StatusCode::NOT_FOUND, format!("package {m}"));
+    let bad = |m: String| (StatusCode::BAD_GATEWAY, format!("package {m}"));
+    let manifest: Manifest = serde_json::from_slice(
+        &std::fs::read(dir.join("manifest.json")).map_err(|e| missing(format!("manifest: {e}")))?,
+    )
+    .map_err(|e| bad(format!("manifest: {e}")))?;
+    let server =
+        std::fs::read(dir.join("server.wasm")).map_err(|e| missing(format!("server.wasm: {e}")))?;
+    let ui = std::fs::read(dir.join("ui").join("ui.wasm")).ok();
+    Ok(LoadedPackage {
+        manifest,
+        server,
+        ui,
+    })
+}
+
+/// Fetches `{base}/manifest.json`, `{base}/server.wasm` and
+/// `{base}/ui/ui.wasm` over HTTP — the room DO's `fetch_package` ported
+/// to blocking ureq (this code already runs on the blocking pool).
+fn load_remote_package(base: &str) -> Result<LoadedPackage, (StatusCode, String)> {
+    let bad = |m: String| (StatusCode::BAD_GATEWAY, format!("package {m}"));
+    let base = base.trim_end_matches('/');
+    let manifest: Manifest = fetch_pkg_json(&format!("{base}/manifest.json"))
+        .map_err(|e| bad(format!("manifest: {e}")))?;
+    let server = fetch_pkg_bytes(&format!("{base}/server.wasm"))
+        .map_err(|e| bad(format!("server.wasm: {e}")))?;
+    let ui = fetch_pkg_bytes_opt(&format!("{base}/ui/ui.wasm"))
+        .map_err(|e| bad(format!("ui/ui.wasm: {e}")))?;
+    Ok(LoadedPackage {
+        manifest,
+        server,
+        ui,
+    })
+}
+
+/// The wasm file [`RoomSession::ensure_guest`] verifies and instantiates:
+/// `server.wasm` for server guests, `ui/ui.wasm` for UI guests — `Err`
+/// when a UI guest is requested of a package that serves none.
+fn guest_wasm(pkg: &LoadedPackage, ui: bool) -> Result<(&'static str, &[u8]), String> {
+    if ui {
+        pkg.ui
+            .as_deref()
+            .map(|wasm| ("ui/ui.wasm", wasm))
+            .ok_or_else(|| "package has no ui/ui.wasm".to_string())
+    } else {
+        Ok(("server.wasm", pkg.server.as_slice()))
+    }
+}
+
+/// Install-time package check: every served wasm file must match its
+/// manifest sha256, and a manifest-declared `ui/ui.wasm` must actually
+/// be served — the same rules the room DO's `verify_package` applies.
+fn verify_loaded(pkg: &LoadedPackage) -> Result<(), String> {
+    verify_hash(&pkg.manifest, "server.wasm", &pkg.server)?;
+    match &pkg.ui {
+        Some(ui) => verify_hash(&pkg.manifest, "ui/ui.wasm", ui)?,
+        // Declared but not served = broken package; neither declared
+        // nor served = a server-only app.
+        None if pkg.manifest.files.contains_key("ui/ui.wasm") => {
+            return Err("package declares ui/ui.wasm but it was not served".to_string());
+        }
+        None => {}
+    }
+    Ok(())
 }
 
 /// `app` must be a single normal path component — one directory name
@@ -740,6 +875,32 @@ impl AppState {
             .unwrap_or("localhost");
         format!("http://{host}")
     }
+
+    /// The `pkg` an install records when the body omits it: local mode
+    /// links `{public-base}/{app}` like the catalog; registry mode links
+    /// the index entry's `pkg_base` (PT-0007), resolved now so an app
+    /// the registry does not list fails before the commit.
+    async fn default_pkg(
+        &self,
+        headers: &HeaderMap,
+        app: &str,
+    ) -> Result<String, (StatusCode, String)> {
+        match &self.source {
+            PackageSource::Local(_) => Ok(format!("{}/{app}", self.package_base(headers))),
+            PackageSource::Registry(url) => {
+                let url = url.clone();
+                let app = app.to_string();
+                tokio::task::spawn_blocking(move || registry_pkg_base(&url, &app))
+                    .await
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("blocking task: {e}"),
+                        )
+                    })?
+            }
+        }
+    }
 }
 
 /// `GET /rooms/{room}/ws` → WebSocket upgrade. The room name comes from
@@ -808,12 +969,13 @@ async fn ws_session(socket: WebSocket, state: AppState, room: String, base: Stri
     })
     .await
     .unwrap_or(0);
+    let apps = catalog_apps(&state, &base).await;
     let hello = json!({
         "type": "hello",
         "room": room,
         "client_id": identity.client_id,
         "room_rev": room_rev,
-        "apps": catalog(&state.packages_dir, &base),
+        "apps": apps,
     });
     // Roster snapshot for the joiner, then the `join` broadcast queued
     // for every subscriber (joiner included, per PT-0009).
@@ -1071,20 +1233,45 @@ async fn send_json(sink: &mut SplitSink<WebSocket, Message>, frame: Value) -> bo
         .is_ok()
 }
 
-/// One `hello` catalog entry: app id plus its package URL.
+/// One `hello`/`GET /apps` catalog entry: app id, its package base URL
+/// and which source provided it.
 #[derive(Debug, Serialize)]
 struct CatalogApp {
-    /// App id from the package manifest.
+    /// App id from the package manifest or registry index entry.
     id: String,
-    /// Package base URL + id, e.g. `http://localhost:8099/counter`.
+    /// Package base URL: `{public-base}/{id}` locally, the registry
+    /// entry's `pkg_base` in registry mode.
     pkg: String,
+    /// `"local"` (`--packages-dir` scan) or `"registry"` (`index.json`).
+    source: &'static str,
 }
 
-/// Scans `<packages_dir>/<dir>/manifest.json` for the `hello` catalog:
-/// every subdirectory whose manifest parses and has an `id`, sorted by
-/// id. A missing root or unreadable entries yield fewer/no apps — the
-/// catalog must never break the upgrade.
-fn catalog(packages_dir: &FsPath, base: &str) -> Vec<CatalogApp> {
+/// `catalog` off the async path: registry mode does a blocking HTTP
+/// fetch of `index.json`, local mode a quick fs scan — both are fine on
+/// the blocking pool, and per-call freshness is the PT-0007 MVP policy.
+async fn catalog_apps(state: &AppState, base: &str) -> Vec<CatalogApp> {
+    let source = state.source.clone();
+    let base = base.to_string();
+    tokio::task::spawn_blocking(move || catalog(&source, &base))
+        .await
+        .unwrap_or_default()
+}
+
+/// The package catalog for `source`: local scans `<packages-dir>` per
+/// call; registry fetches `{url}/index.json` per call (PT-0007). Never
+/// fails — a missing dir or unreachable registry yields fewer/no apps;
+/// the catalog must never break the upgrade or `/apps`.
+fn catalog(source: &PackageSource, base: &str) -> Vec<CatalogApp> {
+    match source {
+        PackageSource::Local(dir) => catalog_local(dir, base),
+        PackageSource::Registry(url) => catalog_registry(url),
+    }
+}
+
+/// Scans `<packages_dir>/<dir>/manifest.json` for the catalog: every
+/// subdirectory whose manifest parses and has an `id`, sorted by id.
+/// A missing root or unreadable entries yield fewer/no apps.
+fn catalog_local(packages_dir: &FsPath, base: &str) -> Vec<CatalogApp> {
     #[derive(Deserialize)]
     struct ManifestId {
         id: String,
@@ -1103,10 +1290,108 @@ fn catalog(packages_dir: &FsPath, base: &str) -> Vec<CatalogApp> {
         apps.push(CatalogApp {
             pkg: format!("{base}/{}", manifest.id),
             id: manifest.id,
+            source: "local",
         });
     }
     apps.sort_by(|a, b| a.id.cmp(&b.id));
     apps
+}
+
+/// PT-0007 registry catalog: `{registry}/index.json` entries mapped to
+/// `{id, pkg: pkg_base}` verbatim — `pkg_base` is already a full package
+/// URL, so `base` does not apply. Sorted by id like the local scan.
+fn catalog_registry(registry: &str) -> Vec<CatalogApp> {
+    let Ok(index) = fetch_index(registry) else {
+        return Vec::new();
+    };
+    let mut apps: Vec<CatalogApp> = index
+        .entries
+        .iter()
+        .map(|e| CatalogApp {
+            id: e.id.clone(),
+            pkg: e.pkg_base.trim_end_matches('/').to_string(),
+            source: "registry",
+        })
+        .collect();
+    apps.sort_by(|a, b| a.id.cmp(&b.id));
+    apps
+}
+
+/// The PT-0007 catalog document served as `{registry}/index.json`.
+/// Only the fields consumers need are declared; unknown fields (e.g.
+/// `version`) are skipped per the RFC.
+#[derive(Debug, Deserialize)]
+struct RegistryIndex {
+    /// Every package the registry lists.
+    entries: Vec<RegistryEntry>,
+}
+
+/// One `index.json` entry: package id plus its `pkg_base` URL prefix.
+#[derive(Debug, Deserialize)]
+struct RegistryEntry {
+    /// Package id.
+    id: String,
+    /// URL prefix; `{pkg_base}/manifest.json` must resolve.
+    pkg_base: String,
+}
+
+/// `{registry}/index.json` → the PT-0007 catalog document.
+fn fetch_index(registry: &str) -> Result<RegistryIndex, String> {
+    let url = format!("{}/index.json", registry.trim_end_matches('/'));
+    fetch_pkg_json(&url)
+}
+
+/// `app`'s `pkg_base` from the registry index — install's default `pkg`
+/// in registry mode (PT-0007). The first entry wins when an id repeats
+/// (versioned addressing lists one entry per `(id, version)`).
+fn registry_pkg_base(registry: &str, app: &str) -> Result<String, (StatusCode, String)> {
+    if !valid_app_id(app) {
+        return Err((StatusCode::BAD_REQUEST, format!("bad app id `{app}`")));
+    }
+    let index = fetch_index(registry)
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("registry index: {e}")))?;
+    index
+        .entries
+        .iter()
+        .find(|e| e.id == app)
+        .map(|e| e.pkg_base.trim_end_matches('/').to_string())
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("app `{app}` not in registry index"),
+            )
+        })
+}
+
+/// `GET {url}` → parsed JSON body. Blocking ureq — every caller runs on
+/// the blocking pool (`spawn_blocking` or inside `on_session`).
+fn fetch_pkg_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
+    let bytes = fetch_pkg_bytes(url)?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("parse {url}: {e}"))
+}
+
+/// `GET {url}` → raw body bytes; non-2xx is an error.
+fn fetch_pkg_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let mut resp = ureq::get(url)
+        .call()
+        .map_err(|e| format!("GET {url}: {e}"))?;
+    resp.body_mut()
+        .read_to_vec()
+        .map_err(|e| format!("GET {url}: {e}"))
+}
+
+/// `GET {url}` → `Some(bytes)` on 2xx, `None` on 404 — `ui/ui.wasm` is
+/// optional, so a missing file is not an error.
+fn fetch_pkg_bytes_opt(url: &str) -> Result<Option<Vec<u8>>, String> {
+    match ureq::get(url).call() {
+        Ok(mut resp) => resp
+            .body_mut()
+            .read_to_vec()
+            .map(Some)
+            .map_err(|e| format!("GET {url}: {e}")),
+        Err(ureq::Error::StatusCode(404)) => Ok(None),
+        Err(e) => Err(format!("GET {url}: {e}")),
+    }
 }
 
 fn ui_key(app: &str) -> String {
@@ -1167,7 +1452,7 @@ mod tests {
     /// never going back within the room.
     #[test]
     fn next_now_is_server_time_and_monotonic() {
-        let mut session = RoomSession::new(PathBuf::new());
+        let mut session = RoomSession::new(PackageSource::Local(PathBuf::new()));
         let first = session.next_now();
         let second = session.next_now();
         // ~2001-09 in unix ms; anything near 0 or a small client value
@@ -1228,7 +1513,7 @@ mod tests {
     fn install_commits_to_room_domain() {
         let dir = temp_packages();
         write_package(&dir, "counter", false);
-        let mut s = RoomSession::new(dir.clone());
+        let mut s = RoomSession::new(PackageSource::Local(dir.clone()));
         let m = s.install("counter", "http://x/counter").unwrap();
         assert_eq!(m.rev, 1);
         assert_eq!(m.changes.len(), 1);
@@ -1250,7 +1535,7 @@ mod tests {
     #[test]
     fn install_rejects_bad_packages() {
         let dir = temp_packages();
-        let mut s = RoomSession::new(dir.clone());
+        let mut s = RoomSession::new(PackageSource::Local(dir.clone()));
         for (app, want) in [
             ("ghost", StatusCode::NOT_FOUND),
             ("../escape", StatusCode::BAD_REQUEST),
@@ -1273,7 +1558,7 @@ mod tests {
     fn uninstall_drops_record_and_domain() {
         let dir = temp_packages();
         write_package(&dir, "counter", false);
-        let mut s = RoomSession::new(dir.clone());
+        let mut s = RoomSession::new(PackageSource::Local(dir.clone()));
         s.install("counter", "http://x/counter").unwrap();
         let u = s.uninstall("counter").unwrap();
         assert_eq!(u.rev, 2);
@@ -1301,7 +1586,7 @@ mod tests {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             broadcasters: Arc::new(Mutex::new(HashMap::new())),
             presence: Arc::new(Mutex::new(HashMap::new())),
-            packages_dir: PathBuf::new(),
+            source: PackageSource::Local(PathBuf::new()),
             public_url: None,
         };
         let mut rx = state.subscribe("r");
@@ -1320,5 +1605,149 @@ mod tests {
         assert_eq!(frame["app"], json!("room"));
         assert_eq!(frame["rev"], json!(7));
         assert_eq!(frame["changes"][0]["path"], json!("apps/counter"));
+    }
+
+    /// A bound-but-not-yet-serving stub: returns the listener and its
+    /// `http://addr` base so tests can build routes that reference it.
+    fn stub_listener() -> (std::net::TcpListener, String) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        (listener, format!("http://{addr}"))
+    }
+
+    /// Minimal HTTP/1.1 server for registry-mode tests: answers each
+    /// request with the route whose path matches (`404` otherwise),
+    /// `connection: close`. Runs on its own thread; the listener is
+    /// consumed so the thread lives until the test process exits.
+    fn serve_routes(listener: std::net::TcpListener, routes: Vec<(String, u16, Vec<u8>)>) {
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read through the header terminator; these GETs carry
+                // no body, so the request line is already complete.
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                    if buf.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&buf);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let (status, body) = routes
+                    .iter()
+                    .find(|(p, _, _)| *p == path)
+                    .map(|(_, s, b)| (*s, b.clone()))
+                    .unwrap_or((404, b"not found".to_vec()));
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+    }
+
+    /// The package-file routes for one app under `{base}/apps/{app}`:
+    /// `manifest.json` with real sha256 entries plus `server.wasm` and
+    /// `ui/ui.wasm` (`corrupt` declares a wrong server.wasm hash).
+    fn package_file_routes(app: &str, corrupt: bool) -> Vec<(String, u16, Vec<u8>)> {
+        let server = b"fake-server-wasm".to_vec();
+        let ui = b"fake-ui-wasm".to_vec();
+        let manifest = json!({
+            "id": app,
+            "abi": "wasm-app-server/1",
+            "version": 1,
+            "files": {
+                "server.wasm": sha256_hex(if corrupt { &b"other"[..] } else { &server[..] }),
+                "ui/ui.wasm": sha256_hex(&ui),
+            },
+        });
+        vec![
+            (
+                format!("/apps/{app}/manifest.json"),
+                200,
+                serde_json::to_vec(&manifest).unwrap(),
+            ),
+            (format!("/apps/{app}/server.wasm"), 200, server),
+            (format!("/apps/{app}/ui/ui.wasm"), 200, ui),
+        ]
+    }
+
+    /// The `index.json` route listing `entries` verbatim.
+    fn index_route(entries: Value) -> (String, u16, Vec<u8>) {
+        (
+            "/index.json".to_string(),
+            200,
+            json!({ "entries": entries }).to_string().into_bytes(),
+        )
+    }
+
+    /// PT-0007: registry mode maps `index.json` entries to catalog apps
+    /// — `pkg` is the entry's `pkg_base` (trailing `/` trimmed), `base`
+    /// does not apply.
+    #[test]
+    fn registry_catalog_maps_index_entries() {
+        let (listener, base) = stub_listener();
+        serve_routes(
+            listener,
+            vec![index_route(json!([
+                { "id": "counter", "version": 1, "pkg_base": format!("{base}/apps/counter") },
+                { "id": "poll", "version": 1, "pkg_base": format!("{base}/apps/poll/") },
+            ]))],
+        );
+        let registry = base.clone();
+        let apps = catalog(&PackageSource::Registry(registry), "http://ignored");
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].id, "counter");
+        assert_eq!(apps[0].pkg, format!("{base}/apps/counter"));
+        assert_eq!(apps[0].source, "registry");
+        assert_eq!(apps[1].id, "poll");
+        // Trailing `/` on pkg_base is trimmed.
+        assert_eq!(apps[1].pkg, format!("{base}/apps/poll"));
+    }
+
+    /// PT-0007: install resolves the default `pkg` to the index entry's
+    /// `pkg_base` and verifies the remote package's sha256 before
+    /// commit; unknown or corrupt entries fail.
+    #[test]
+    fn registry_install_verifies_remote_package() {
+        let (listener, base) = stub_listener();
+        let mut routes = vec![index_route(json!([
+            { "id": "counter", "version": 1, "pkg_base": format!("{base}/apps/counter") },
+            { "id": "broken", "version": 1, "pkg_base": format!("{base}/apps/broken") },
+        ]))];
+        routes.extend(package_file_routes("counter", false));
+        routes.extend(package_file_routes("broken", true));
+        serve_routes(listener, routes);
+
+        let mut s = RoomSession::new(PackageSource::Registry(base.clone()));
+        // The install default resolves through the index like
+        // `AppState::default_pkg` does.
+        let pkg = registry_pkg_base(&base, "counter").unwrap();
+        assert_eq!(pkg, format!("{base}/apps/counter"));
+        let m = s.install("counter", &pkg).unwrap();
+        assert_eq!(m.rev, 1);
+        assert_eq!(s.room_state().unwrap()["trees"]["apps/counter"], json!(pkg));
+
+        // Not in the index → NOT_FOUND before any fetch of package files.
+        let err = s.install("ghost", "http://x/ghost").unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        // sha256 mismatch on a served file → BAD_GATEWAY.
+        let err = s.install("broken", "http://x/broken").unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+        assert_eq!(s.room_state().unwrap()["rev"], json!(1));
     }
 }
