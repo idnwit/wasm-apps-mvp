@@ -79,6 +79,18 @@ members = ["counter-ui"]
 group = "guests"
 desc = "Counter UI guest: frame to scene"
 
+[[brick]]
+name = "poll-server"
+members = ["poll-server"]
+group = "guests"
+desc = "Poll server guest: describe/run/snapshot/restore"
+
+[[brick]]
+name = "poll-ui"
+members = ["poll-ui"]
+group = "guests"
+desc = "Poll UI guest: frame to scene"
+
 # ---- apps (composition roots) ----
 
 [[group]]
