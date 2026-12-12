@@ -1,0 +1,11 @@
+# Build context for docker/room-worker.Dockerfile. The image bakes in no
+# repo content (the checkout is mounted at /repo at run time), so the
+# context only needs to be small — exclude everything bulky.
+.git
+**/target
+**/dist
+**/build
+**/.wrangler
+**/.local-evidence
+store
+mobile

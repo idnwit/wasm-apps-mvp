@@ -1,0 +1,50 @@
+name: deploy-room
+
+# Deploys the Cloudflare Worker + Durable Object in crates/apps/room:
+# docker/room-worker.Dockerfile provides rust 1.100.0 + node 22 +
+# worker-build; the container runs `worker-build` (wasm-bindgen ->
+# build/worker/shim.mjs) then `wrangler deploy` with PACKAGE_BASE pointed
+# at the PT-0007 GitHub Pages registry. The checkout is mounted at /repo
+# (read-write) so build/ artifacts land on the runner.
+#
+# One-time repo setup: add secrets CLOUDFLARE_API_TOKEN (Workers Scripts
+# edit + Durable Objects) and CLOUDFLARE_ACCOUNT_ID. The Pages registry
+# itself is already live (deploy-pages.yml). Until the secrets exist,
+# runs fail at the wrangler step.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "crates/apps/room/**"
+      - "crates/kits/**"
+      - "crates/adapters/host-wasmi/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "docker/**"
+      - ".github/workflows/deploy-room.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build room-worker image
+        run: docker build -f docker/room-worker.Dockerfile -t room-worker .
+      - name: Build worker bundle and deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/repo" \
+            -v room-worker-cargo-registry:/usr/local/cargo/registry \
+            -v room-worker-cargo-git:/usr/local/cargo/git \
+            -v room-worker-npm-cache:/root/.npm \
+            -e CLOUDFLARE_API_TOKEN \
+            -e CLOUDFLARE_ACCOUNT_ID \
+            room-worker sh -c 'cd crates/apps/room && worker-build && npx --yes wrangler@4 deploy --var "PACKAGE_BASE:https://idnwit.github.io/wasm-apps-mvp/apps"'

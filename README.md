@@ -17,7 +17,7 @@ protocol yet.
 | `mobile/` | `ios-demo`, `android-demo` — standalone GPUI iOS/Android proofs |
 | `web/cloudflare-durableobject/` | local CF-path demo: `demo.sh` + [README](web/cloudflare-durableobject/README.md) |
 | `scripts/` | `e2e-room.sh`, `package-ios-app.sh`, `package-android-apk.sh`, `android-evidence.sh` |
-| `.github/workflows/` | `ci.yml` (Linux), `ios.yml` (sim build+run+screenshot), `android.yml` (APK+emulator render), `deploy-pages.yml` (pack → `index.json` → gh-pages registry) |
+| `.github/workflows/` | `ci.yml` (Linux), `ios.yml` (sim build+run+screenshot), `android.yml` (APK+emulator render), `deploy-pages.yml` (pack → `index.json` → gh-pages registry), `deploy-room.yml` (docker → worker-build → `wrangler deploy`) |
 
 `brickie.toml` enforces the onion architecture (kits → adapters →
 guests → apps → bins); `brickie check` reports 0 errors.
@@ -124,6 +124,27 @@ Full Cloudflare path (needs `worker-build` + `npx wrangler@4`):
 
 ```bash
 web/cloudflare-durableobject/demo.sh
+```
+
+### Deploy the room worker
+
+`.github/workflows/deploy-room.yml` runs on pushes to `master` touching
+the worker, its path deps, the lockfile or `docker/` (plus manual
+dispatch). It builds `docker/room-worker.Dockerfile` — rust 1.100.0 +
+node 22 + `worker-build` — mounts the checkout at `/repo`, runs
+`worker-build`, then `npx wrangler@4 deploy` with
+`PACKAGE_BASE=https://idnwit.github.io/wasm-apps-mvp/apps` so the
+deployed DO reads packages from the PT-0007 registry (`wrangler.toml`'s
+`localhost:8124` value is for `wrangler dev` only). Requires repo secrets
+`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
+
+Manual equivalent:
+
+```bash
+docker build -f docker/room-worker.Dockerfile -t room-worker .
+docker run --rm -v "$PWD:/repo" -w /repo \
+  -e CLOUDFLARE_API_TOKEN -e CLOUDFLARE_ACCOUNT_ID room-worker \
+  sh -c 'cd crates/apps/room && worker-build && npx --yes wrangler@4 deploy --var "PACKAGE_BASE:https://idnwit.github.io/wasm-apps-mvp/apps"'
 ```
 
 ### Package sources (PT-0007)
