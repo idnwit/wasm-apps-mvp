@@ -55,6 +55,25 @@ fn counter_scene(count: u64) -> Scene {
     .expect("counter scene is valid")
 }
 
+/// The scene action handler: `+`/`-` mutate `count`, then the view swaps
+/// in the fresh scene.
+#[cfg(target_os = "ios")]
+fn counter_handler(me: gpui::Entity<SceneView>, count: Rc<RefCell<u64>>) -> ActionHandler {
+    Rc::new(move |action, app| {
+        let mut count = count.borrow_mut();
+        match action.get("op").and_then(|op| op.as_str()) {
+            Some("increment") => *count += 1,
+            Some("decrement") => *count = count.saturating_sub(1),
+            _ => {}
+        }
+        let scene = counter_scene(*count);
+        me.update(app, |view: &mut SceneView, cx| {
+            view.set_scene(scene);
+            cx.notify();
+        });
+    })
+}
+
 #[cfg(target_os = "ios")]
 fn main() {
     gpui_platform::application().run(|cx| {
@@ -62,21 +81,7 @@ fn main() {
             let count = Rc::new(RefCell::new(0u64));
             cx.new(move |cx| {
                 let me = cx.entity();
-                let count = count.clone();
-                let handler: ActionHandler = Rc::new(move |action, app| {
-                    let mut count = count.borrow_mut();
-                    match action.get("op").and_then(|op| op.as_str()) {
-                        Some("increment") => *count += 1,
-                        Some("decrement") => *count = count.saturating_sub(1),
-                        _ => {}
-                    }
-                    let scene = counter_scene(*count);
-                    me.update(app, |view: &mut SceneView, cx| {
-                        view.set_scene(scene);
-                        cx.notify();
-                    });
-                });
-                SceneView::new(counter_scene(0), handler)
+                SceneView::new(counter_scene(0), counter_handler(me, count))
             })
         })
         .detach_and_log_err(cx);

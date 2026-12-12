@@ -84,7 +84,7 @@ desc = "Counter UI guest: frame to scene"
 [[group]]
 name = "apps"
 tags = ["app"]
-desc = "Composition roots as libraries: pick adapters, wire, expose run"
+desc = "Composition roots: pick adapters, wire, expose run"
 
 [[brick]]
 name = "pack"
@@ -122,6 +122,12 @@ name = "shell-bin"
 members = ["path:crates/shell/src/main.rs"]
 group = "bins"
 desc = "Boots the GPUI shell"
+
+[[brick]]
+name = "ios-demo"
+members = ["ios-demo"]
+desc = "iOS demo: renders a proto::Scene counter through ui-gpui"
+group = "apps"
 
 # ---- rules ----
 
