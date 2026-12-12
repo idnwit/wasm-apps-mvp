@@ -52,6 +52,7 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
+use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 
 /// Arguments for [`run`].
@@ -99,6 +100,10 @@ pub async fn run(args: WebDemoArgs) -> std::io::Result<()> {
             .route("/rooms/{room}/apps/{app}/action", post(room_action))
             .route("/rooms/{room}/apps/{app}/frame", get(room_frame));
     }
+    // Demo-permissive CORS: the ui-demo page is served from a different
+    // origin (e.g. a python http.server) and must reach the room API.
+    // Local development only — never ship this posture to production.
+    let app = app.layer(CorsLayer::permissive());
     let listener = tokio::net::TcpListener::bind(&args.addr).await?;
     println!("web-demo listening on http://{}", args.addr);
     axum::serve(listener, app.with_state(state)).await

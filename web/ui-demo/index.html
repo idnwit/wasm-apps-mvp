@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>wasm-apps-mvp — dynamic UI wasm proof</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px;
+    background: #0d1117; color: #e6edf3;
+    font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  header { margin-bottom: 16px; }
+  h1 { font-size: 16px; margin: 0 0 8px; color: #7ee787; }
+  .meta { color: #8b949e; margin: 2px 0; word-break: break-all; }
+  .meta b { color: #e6edf3; font-weight: 600; }
+  .ok { color: #7ee787; } .bad { color: #ff7b72; }
+  #scene {
+    margin-top: 20px; padding: 20px;
+    background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+    min-height: 120px;
+  }
+  .col { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+  .row { display: flex; flex-direction: row; gap: 10px; align-items: center; }
+  .scene-text { font-size: 18px; }
+  button {
+    background: #21262d; color: #e6edf3; border: 1px solid #30363d;
+    border-radius: 6px; padding: 6px 16px; font: inherit; cursor: pointer;
+  }
+  button:hover { background: #30363d; }
+  input[type=text] {
+    background: #0d1117; color: #e6edf3; border: 1px solid #30363d;
+    border-radius: 6px; padding: 5px 10px; font: inherit; min-width: 200px;
+  }
+  #log {
+    margin-top: 16px; padding: 12px 16px; white-space: pre-wrap;
+    background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+    color: #8b949e; font-size: 12px; max-height: 260px; overflow: auto;
+  }
+  #log .step { color: #79c0ff; }
+  #err { color: #ff7b72; margin-top: 12px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>wasm-apps-mvp — UI artifact loaded by URL, executed client-side</h1>
+  <div class="meta" id="m-api"></div>
+  <div class="meta" id="m-pkg"></div>
+  <div class="meta" id="m-room"></div>
+  <div class="meta" id="m-artifact"></div>
+  <div class="meta" id="m-hash"></div>
+</header>
+<div id="scene"><span class="meta">loading…</span></div>
+<div id="err"></div>
+<div id="log"></div>
+
+<script>
+"use strict";
+
+const q = new URLSearchParams(location.search);
+const api  = (q.get("api")  || "http://localhost:8080").replace(/\/+$/, "");
+const pkg  = (q.get("pkg")  || api + "/counter").replace(/\/+$/, "");
+const room = q.get("room") || "main";
+const app  = q.get("app")  || "counter";
+const user = q.get("user") || "ann";
+
+const sceneEl = document.getElementById("scene");
+const errEl   = document.getElementById("err");
+const logEl   = document.getElementById("log");
+
+function log(step, msg) {
+  const div = document.createElement("div");
+  div.innerHTML = `<span class="step">${step}</span> ${msg}`;
+  logEl.appendChild(div);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+function fail(msg) { errEl.textContent += msg + "\n"; }
+
+// ---- provenance header ----
+document.getElementById("m-api").innerHTML     = `API: <b>${api}</b>`;
+document.getElementById("m-pkg").innerHTML     = `Package: <b>${pkg}</b>`;
+document.getElementById("m-room").innerHTML   = `Room: <b>${room}</b>  App: <b>${app}</b>  User: <b>${user}</b>`;
+document.getElementById("m-artifact").textContent = `UI artifact: ${pkg}/ui/ui.wasm`;
+
+async function sha256hex(buf) {
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ---- wasm guest plumbing (wasm-app-ui/1 ABI) ----
+// Exports: in_ptr()/out_ptr() -> u32 (call once; buffers are pre-reserved,
+// addresses are stable), frame(len) -> u32. Input JSON at in_ptr, output
+// JSON at out_ptr. `memory` is exported by the cdylib.
+let guest = null; // { exports, inPtr, outPtr }
+
+function instantiate(bytes) {
+  return WebAssembly.instantiate(bytes, {}).then(({ instance }) => {
+    const ex = instance.exports;
+    for (const name of ["in_ptr", "out_ptr", "frame", "describe", "memory"])
+      if (ex[name] === undefined) throw new Error(`ui.wasm missing export ${name}`);
+    const inPtr  = ex.in_ptr();
+    const outPtr = ex.out_ptr();
+    log("abi", `exports ok — in_ptr=${inPtr} out_ptr=${outPtr}`);
+    guest = { ex, inPtr, outPtr };
+    // describe() takes a len arg and ignores it; empty input.
+    const dlen = ex.describe(0);
+    const dbytes = new Uint8Array(ex.memory.buffer, outPtr, dlen);
+    const desc = JSON.parse(new TextDecoder().decode(dbytes));
+    log("describe", JSON.stringify(desc));
+  });
+}
+
+function callFrame(req) {
+  const input = new TextEncoder().encode(JSON.stringify(req));
+  // Fresh view each call: frame() may grow memory and detach the buffer.
+  new Uint8Array(guest.ex.memory.buffer).set(input, guest.inPtr);
+  const outLen = guest.ex.frame(input.length);
+  const out = new Uint8Array(guest.ex.memory.buffer, guest.outPtr, outLen);
+  return JSON.parse(new TextDecoder().decode(out));
+}
+
+// ---- room API ----
+async function getState() {
+  const r = await fetch(`${api}/rooms/${room}/apps/${app}/state`);
+  if (r.status === 404) return { rev: 0, trees: {} }; // app not registered yet
+  if (!r.ok) throw new Error(`state ${r.status}: ${await r.text()}`);
+  return r.json(); // {rev, trees}
+}
+
+async function postAction(action) {
+  const body = {
+    ctx: { actor: "user", id: user, role: "user", now: Date.now() },
+    action,
+  };
+  const r = await fetch(`${api}/rooms/${room}/apps/${app}/action`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const v = await r.json();
+  if (!r.ok) throw new Error(`action ${r.status}: ${JSON.stringify(v)}`);
+  return v; // {status:"ok"|"err", changes?, error?, rev}
+}
+
+async function refresh() {
+  const st = await getState();
+  const scene = callFrame({ user, now: Date.now(), trees: st.trees || {} });
+  render(scene.root);
+  log("frame", `rev=${st.rev} trees=${JSON.stringify(st.trees)}`);
+}
+
+// ---- scene renderer (proto::Node: column|row|text|button|input) ----
+function render(node) {
+  sceneEl.textContent = "";
+  sceneEl.appendChild(nodeView(node));
+}
+
+function nodeView(n) {
+  switch (n.kind) {
+    case "column": {
+      const d = el("div", "col");
+      n.children.forEach(c => d.appendChild(nodeView(c)));
+      return d;
+    }
+    case "row": {
+      const d = el("div", "row");
+      n.children.forEach(c => d.appendChild(nodeView(c)));
+      return d;
+    }
+    case "text": {
+      const s = document.createElement("span");
+      s.className = "scene-text";
+      s.textContent = n.text;
+      return s;
+    }
+    case "button": {
+      const b = document.createElement("button");
+      b.textContent = n.label;
+      b.onclick = () => sendAction(n.action);
+      return b;
+    }
+    case "input": {
+      const wrap = el("div", "row");
+      const lab = document.createElement("span");
+      lab.textContent = n.label + ":";
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.value = n.value || "";
+      const send = () => {
+        const action = Object.assign({}, n.action, { text: inp.value });
+        sendAction(action);
+      };
+      inp.onkeydown = e => { if (e.key === "Enter") send(); };
+      const btn = document.createElement("button");
+      btn.textContent = "set";
+      btn.onclick = send;
+      wrap.append(lab, inp, btn);
+      return wrap;
+    }
+    default:
+      return el("span", "scene-text", `unknown node kind: ${n.kind}`);
+  }
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+async function sendAction(action) {
+  log("action", `POST ${action ? JSON.stringify(action) : "null"}`);
+  try {
+    const out = await postAction(action);
+    log("action", `-> ${JSON.stringify(out)}`);
+    if (out.status === "err") fail(`action rejected: ${out.error}`);
+    await refresh();
+  } catch (e) {
+    fail(`action failed: ${e.message}`);
+  }
+}
+
+// ---- boot ----
+(async () => {
+  try {
+    log("fetch", `GET ${pkg}/manifest.json`);
+    const manifest = await (await fetch(`${pkg}/manifest.json`)).json();
+    document.getElementById("m-pkg").innerHTML =
+      `Package: <b>${pkg}</b> — id=<b>${manifest.id}</b> abi=<b>${manifest.abi}</b> v${manifest.version}`;
+
+    log("fetch", `GET ${pkg}/ui/ui.wasm`);
+    const wasmResp = await fetch(`${pkg}/ui/ui.wasm`);
+    const wasmBytes = await wasmResp.arrayBuffer();
+    const n = wasmBytes.byteLength;
+    const hash = await sha256hex(wasmBytes);
+    const expected = manifest.files && manifest.files["ui/ui.wasm"];
+    const match = expected === hash;
+    document.getElementById("m-artifact").innerHTML =
+      `UI artifact: <b>${pkg}/ui/ui.wasm</b> — <b>${n}</b> bytes`;
+    document.getElementById("m-hash").innerHTML =
+      `sha256 ${hash} <span class="${match ? "ok" : "bad"}">${match ? "✓ matches manifest" : "✗ MISMATCH (expected " + expected + ")"}</span>`;
+    log("sha256", `${n} bytes -> ${hash} ${match ? "OK" : "MISMATCH"}`);
+    if (!match) throw new Error("ui.wasm sha256 does not match manifest");
+
+    log("wasm", `WebAssembly.instantiate(${n} bytes)`);
+    await instantiate(wasmBytes);
+
+    log("api", `GET ${api}/rooms/${room}/apps/${app}/state`);
+    await refresh();
+    log("done", "ready — buttons post actions through the room API");
+  } catch (e) {
+    fail(`boot failed: ${e.message || e}`);
+    sceneEl.innerHTML = '<span class="bad">boot failed — see error below</span>';
+  }
+})();
+</script>
+</body>
+</html>

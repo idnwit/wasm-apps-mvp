@@ -31,8 +31,30 @@ use worker::*;
 const STATE_KEY: &str = "room";
 const DEFAULT_PACKAGE_BASE: &str = "http://localhost:8123";
 
+/// Demo-permissive CORS for local development: the ui-demo page runs on a
+/// different origin (e.g. a python http.server) and must reach the room
+/// API. `*` origin, GET/POST/OPTIONS and `content-type` cover the whole
+/// surface. Never ship this posture to production.
+fn demo_cors() -> Cors {
+    Cors::new()
+        .with_origins(["*"])
+        .with_methods([Method::Get, Method::Post, Method::Options])
+        .with_allowed_headers(["content-type"])
+}
+
 #[event(fetch)]
 async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    let cors = demo_cors();
+    // Browser preflight: answer before routing; the DO never sees OPTIONS.
+    if req.method() == Method::Options {
+        return Response::empty()?.with_status(204).with_cors(&cors);
+    }
+    // `with_cors` (not `headers_mut`) because DO-forwarded responses carry
+    // immutable headers; it rebuilds them on a fresh mutable Headers.
+    route(req, env).await?.with_cors(&cors)
+}
+
+async fn route(req: Request, env: Env) -> Result<Response> {
     let url = req.url()?;
     let segs: Vec<&str> = url.path().trim_start_matches('/').split('/').collect();
     if segs.first() == Some(&"health") {
