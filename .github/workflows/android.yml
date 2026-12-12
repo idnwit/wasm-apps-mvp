@@ -1,0 +1,80 @@
+name: android
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "mobile/**"
+      - "crates/ui-gpui/**"
+      - "crates/proto/**"
+      - "scripts/package-android-apk.sh"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build android_demo .so (arm64-v8a + x86_64)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          cd mobile/android-demo
+          cargo ndk -t arm64-v8a -t x86_64 -o dist build --release
+      - name: Package APK
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: ./scripts/package-android-apk.sh mobile/android-demo/dist dist/android-demo.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-demo-apk
+          path: dist/android-demo.apk
+
+  emulator:
+    needs: build-apk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-demo-apk
+          path: apk
+      - name: Boot emulator, install, launch, screenshot
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: >-
+            -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+            -no-snapshot-save -memory 4096
+          script: |
+            set -e
+            adb install -r apk/android-demo.apk
+            adb shell am start -n com.idnwit.androiddemo/android.app.NativeActivity
+            sleep 12
+            adb exec-out screencap -p > android-demo.png
+            adb logcat -d -t 300 > logcat.txt || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-demo-evidence
+          path: |
+            android-demo.png
+            logcat.txt

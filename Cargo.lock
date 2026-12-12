@@ -2827,6 +2827,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ios-demo"
+version = "0.0.0"
+dependencies = [
+ "gpui",
+ "gpui_platform",
+ "proto",
+ "serde_json",
+ "ui-gpui",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
