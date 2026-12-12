@@ -24,8 +24,20 @@
   }
   .app-btn:hover { background: #30363d; }
   .app-btn.active { border-color: #7ee787; color: #7ee787; }
+  .app-btn:disabled { opacity: .5; cursor: default; }
+  .app-uninstall { padding: 4px 9px; font-size: 12px; line-height: 1; }
   #apps a { color: #79c0ff; font-size: 12px; text-decoration: none; }
   #apps a:hover { text-decoration: underline; }
+  #store {
+    margin-bottom: 12px; padding: 10px 14px;
+    background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+  }
+  .store-head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin-bottom: 4px; }
+  .store-title { color: #7ee787; font-weight: 600; }
+  .store-row { display: flex; gap: 10px; align-items: baseline; padding: 3px 0; flex-wrap: wrap; }
+  .store-id { color: #e6edf3; min-width: 72px; }
+  .store-ver, .store-pkg { color: #8b949e; font-size: 12px; }
+  .store-pkg { word-break: break-all; }
   #scene {
     margin-top: 4px; padding: 20px;
     background: #161b22; border: 1px solid #30363d; border-radius: 8px;
@@ -71,6 +83,7 @@
   <div class="meta" id="m-hash"></div>
 </header>
 <div id="apps"></div>
+<div id="store"></div>
 <div id="scene"><span class="meta">loading…</span></div>
 <div id="stats"></div>
 <div id="err"></div>
@@ -85,12 +98,20 @@ const pkgParam = q.get("pkg");                          // explicit pkg override
 const room     = q.get("room") || "main";
 const appParam = q.get("app")  || "counter";
 const user     = q.get("user") || "ann";
+// PT-0007 static package registry: a static catalog document at
+// `{base}/index.json` listing {id, version, pkg_base} entries. The index
+// is only a hint — install is verified server-side and ui.wasm is
+// sha256-checked against the package manifest at load time.
+// `?registry=` overrides the base URL.
+const REGISTRY_DEFAULT = "https://idnwit.github.io/wasm-apps-mvp";
+const registryBase = (q.get("registry") || REGISTRY_DEFAULT).replace(/\/+$/, "");
 
 const sceneEl = document.getElementById("scene");
 const errEl   = document.getElementById("err");
 const logEl   = document.getElementById("log");
 const statsEl = document.getElementById("stats");
 const appsEl  = document.getElementById("apps");
+const storeEl = document.getElementById("store");
 
 function log(step, msg) {
   const div = document.createElement("div");
@@ -107,11 +128,21 @@ function fail(msg) { errEl.textContent += msg + "\n"; }
 document.getElementById("m-api").innerHTML = `API: <b>${api}</b>`;
 document.getElementById("m-room").innerHTML = `Room: <b>${room}</b>  App: <b id="m-app">${appParam}</b>  User: <b>${user}</b>`;
 
-// ================= transport state =================
+// ================= transport + sync state =================
 // mode: "connecting" -> "websocket" (hello received) or "http" (fallback).
-// In websocket mode `trees` is the authoritative local mirror of the app's
-// committed path->value map, mutated only by `changes` broadcasts; every
-// other client in the room converges to the same state the same way.
+//
+// PT-0008 scoped sync domains: a room's state is a SET of named domains,
+// each its own {rev, trees} mirror in `domains`. "room" is the managed
+// domain — room metadata plus the installed-app registry at `apps/{id}`
+// paths (value = package base URL recorded at install). Every other key
+// is an app id: that app's guest domain. `changes` frames fold into the
+// mirror tagged by `domain` (the deprecated `app` field is the fallback
+// tag); a room-domain delta on `apps/{id}` updates the installed set,
+// per-app deltas update only that app's mirror. Mirrors persist across
+// app switches and ws reconnects — switching apps never refetches — and
+// a rev gap resyncs just that domain via its /state endpoint.
+const ROOM_DOMAIN = "room"; // managed domain id; reserved, never an app
+
 let mode = "connecting";
 let ws = null;
 let wsState = "—";              // — | connecting | connected | closed
@@ -119,15 +150,20 @@ let helloSeen = false;          // hello received on the CURRENT socket
 let everHello = false;          // any socket ever completed hello
 let clientId = null;            // server-issued session id from hello (PT-0009)
 let members = new Map();        // presence roster: client_id -> name|null
-let apps = [];                  // [{id, pkg}] from hello
+let apps = [];                  // hello catalog [{id,pkg}] — packages the host can serve
+const domains = new Map();      // domain -> {rev, trees, ready, syncing, again, pending[]}
 let currentApp = null;
-let currentPkg = null;
 let appSeq = 0;                 // selectApp race token
-let stateReady = false;         // initial GET state done for currentApp
-let pendingChanges = [];        // changes msgs queued until stateReady
-let trees = {};                 // flat path -> value, current app only
-let localRev = 0;
 let backoff = 1000;
+
+// Store (PT-0007): entries of the static registry index.json.
+let registryEntries = [];
+let registryError = null;
+
+// UI guests cached per app id: {pkg, guest} — the instantiated ui.wasm
+// module plus the pkg URL it was loaded from (a changed pkg refetches).
+const guestCache = new Map();
+let guest = null; // active app's {exports, inPtr, outPtr}
 
 const stats = {
   changes: 0,                   // change ops applied (cumulative)
@@ -136,8 +172,151 @@ const stats = {
 };
 let obsTotal = 0, obsAttr = 0;  // MutationObserver ground truth (records)
 
+// ---- domain mirrors ----
+function getMirror(domain) {
+  let m = domains.get(domain);
+  if (!m) {
+    m = { rev: -1, trees: {}, ready: false, syncing: null, again: false, pending: [] };
+    domains.set(domain, m);
+  }
+  return m;
+}
+function roomMirror() { return domains.get(ROOM_DOMAIN); }
+function roomReady() { const m = roomMirror(); return !!(m && m.ready); }
+function currentMirror() { return currentApp ? domains.get(currentApp) : null; }
+function currentTrees() { const m = currentMirror(); return m ? m.trees : {}; }
+function currentRev() { const m = currentMirror(); return m ? m.rev : 0; }
+
+// Installed apps = the `apps/{id}` paths of the managed room domain; the
+// value is the package base URL recorded at install (PT-0008). Sorted by
+// id so the chip order is deterministic.
+function installedList() {
+  const m = roomMirror();
+  const out = [];
+  if (m) {
+    for (const [path, v] of Object.entries(m.trees)) {
+      if (!path.startsWith("apps/")) continue;
+      const id = path.slice(5);
+      if (id && !id.includes("/")) {
+        out.push({ id, pkg: typeof v === "string" && v ? v : null });
+      }
+    }
+  }
+  out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return out;
+}
+
+// GET one domain's committed snapshot. The managed room domain lives at
+// /rooms/{room}/state; app domains at /rooms/{room}/apps/{app}/state
+// (404 = not installed/registered yet -> treated as empty).
+async function fetchDomain(domain) {
+  const url = domain === ROOM_DOMAIN
+    ? `${api}/rooms/${room}/state`
+    : `${api}/rooms/${room}/apps/${encodeURIComponent(domain)}/state`;
+  const r = await fetch(url);
+  if (r.status === 404) return { rev: 0, trees: {} };
+  if (!r.ok) throw new Error(`state ${r.status}: ${await r.text()}`);
+  return r.json(); // {rev, trees}
+}
+
+// Fetch `domain`'s snapshot into its mirror, then fold every frame that
+// arrived while the fetch was in flight (rev-checked, so deltas already
+// inside the snapshot dedupe). This is the per-domain resync of
+// PT-0008/PT-0006 — one lagging domain never blocks another. Concurrent
+// calls coalesce; `again` requests another pass when a resync was asked
+// for mid-sync. Never rejects on fetch failure: the stale mirror keeps
+// folding deltas and a later rev gap resyncs again.
+async function syncDomain(domain) {
+  const m = getMirror(domain);
+  if (m.syncing) { m.again = true; return m.syncing; }
+  m.syncing = (async () => {
+    do {
+      m.again = false;
+      m.ready = false;                    // queue incoming frames
+      let st;
+      try {
+        st = await fetchDomain(domain);
+      } catch (e) {
+        fail(`sync ${domain}: ${e.message || e}`);
+        m.ready = true;                   // resume deltas on the stale mirror
+        return;
+      }
+      m.trees = st.trees || {};
+      m.rev = typeof st.rev === "number" ? st.rev : 0;
+      m.ready = true;
+      const queued = m.pending;
+      m.pending = [];
+      for (const f of queued) {
+        try { applyFrame(domain, f); } catch (e) { fail(`apply ${domain}: ${e.message || e}`); }
+      }
+      try {
+        if (domain === ROOM_DOMAIN) syncInstalled();
+        if (domain === currentApp) rerender(`sync ${domain} rev=${m.rev}`);
+      } catch (e) { fail(`sync ${domain}: ${e.message || e}`); }
+    } while (m.again);
+  })();
+  try { await m.syncing; } finally { m.syncing = null; }
+}
+
+// Fetch the domain's snapshot only when the mirror isn't ready yet —
+// first sight of the domain or after a failed sync.
+function ensureDomain(domain) {
+  const m = getMirror(domain);
+  if (m.ready) return Promise.resolve();
+  if (m.syncing) return m.syncing;
+  return syncDomain(domain);
+}
+
+// A rev gap means broadcast frames were lost (lagged subscriber): refetch
+// this domain — appended to the sync already in flight when there is one.
+function resyncDomain(domain) {
+  const m = getMirror(domain);
+  m.again = true;
+  if (!m.syncing) syncDomain(domain).catch(() => {});
+}
+
+// Reconcile client-side state with the installed set after any
+// room-domain change: drop mirrors and guests of uninstalled apps (their
+// guest domain is destroyed server-side), then re-render chips, store
+// and repair the selection.
+function syncInstalled() {
+  const ids = new Set(installedList().map(a => a.id));
+  for (const d of [...domains.keys()]) {
+    if (d !== ROOM_DOMAIN && !ids.has(d)) {
+      domains.delete(d);
+      guestCache.delete(d);
+    }
+  }
+  afterRoomSync();
+}
+
+// Pick what to render once the room domain is known: keep the current
+// selection while it stays installed, prefer ?app=, else the first
+// installed app. HTTP fallback with an empty registry still selects
+// ?app= — the pre-store single-app demo path (pkg via ?pkg= or {api}/{id}).
+function afterRoomSync() {
+  const inst = installedList();
+  // Warm every installed app's mirror (fetch only when cold) so switching
+  // apps never waits on a state fetch (PT-0008).
+  for (const a of inst) ensureDomain(a.id).catch(() => {});
+  const ids = new Set(inst.map(a => a.id));
+  // Chips and store rows reflect the installed set on every path —
+  // including the selectApp branch below, which doesn't render the store.
+  renderApps(); renderStore(); paintStats();
+  if (currentApp && ids.has(currentApp)) return;
+  let want = null;
+  if (ids.has(appParam)) want = appParam;
+  else if (inst.length) want = inst[0].id;
+  else if (mode === "http") want = appParam;
+  if (want) { selectApp(want); return; }
+  currentApp = null; guest = null; prevRoot = null; rootEl = null;
+  sceneEl.textContent = "";
+  sceneEl.appendChild(el("span", "meta", "no apps installed — install one in the store"));
+}
+
 function paintStats() {
   const L = stats.last;
+  const rm = roomMirror();
   document.getElementById("m-mode").innerHTML =
     `Mode: <b class="${mode === "websocket" ? "ok" : mode === "http" ? "bad" : ""}">${mode}</b>` +
     `  ws: <b>${wsState}</b>`;
@@ -145,7 +324,7 @@ function paintStats() {
   if (appEl && currentApp) appEl.textContent = currentApp;
   const obs = L.obs == null ? "—" : `${L.obs}${L.obsAttr ? ` (${L.obsAttr} attr)` : ""}`;
   statsEl.textContent =
-    `app: ${currentApp || "—"}   rev: ${localRev}   changes applied: ${stats.changes}\n` +
+    `app: ${currentApp || "—"}   rev: ${currentRev()}   room rev: ${rm && rm.ready ? rm.rev : "—"}   changes applied: ${stats.changes}\n` +
     `last update — scene nodes: ${L.total} total / ${L.changed} changed` +
     `   | diff mutations: ${L.diff}   | observer mutations: ${obs}\n` +
     `totals — diff mutations: ${stats.totals.diff}   | observer mutations: ${obsTotal}`;
@@ -168,13 +347,13 @@ function presenceText() {
 // Exports: in_ptr()/out_ptr() -> u32 (call once; buffers are pre-reserved,
 // addresses are stable), frame(len) -> u32. Input JSON at in_ptr, output
 // JSON at out_ptr. `memory` is exported by the cdylib.
-let guest = null; // { exports, inPtr, outPtr }
 
 async function sha256hex(buf) {
   const digest = await crypto.subtle.digest("SHA-256", buf);
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
 }
 
+// Instantiates ui.wasm and returns the guest handle {ex, inPtr, outPtr}.
 function instantiate(bytes) {
   return WebAssembly.instantiate(bytes, {}).then(({ instance }) => {
     const ex = instance.exports;
@@ -183,12 +362,13 @@ function instantiate(bytes) {
     const inPtr  = ex.in_ptr();
     const outPtr = ex.out_ptr();
     log("abi", `exports ok — in_ptr=${inPtr} out_ptr=${outPtr}`);
-    guest = { ex, inPtr, outPtr };
+    const g = { ex, inPtr, outPtr };
     // describe() takes a len arg and ignores it; empty input.
     const dlen = ex.describe(0);
     const dbytes = new Uint8Array(ex.memory.buffer, outPtr, dlen);
     const desc = JSON.parse(new TextDecoder().decode(dbytes));
     log("describe", JSON.stringify(desc));
+    return g;
   });
 }
 
@@ -202,22 +382,32 @@ function callFrame(req) {
 }
 
 // ================= package + room API =================
+// Package base URL for an app, most authoritative first: the room
+// domain's `apps/{id}` record committed at install, the hello catalog's
+// pkg link, the ?pkg= override (only for ?app=), then the default
+// `{api}/{id}` package-host layout.
 function pkgFor(id) {
+  const inst = installedList().find(a => a.id === id);
+  if (inst && inst.pkg) return inst.pkg.replace(/\/+$/, "");
   const a = apps.find(x => x.id === id);
   if (a && a.pkg) return String(a.pkg).replace(/\/+$/, "");
   if (pkgParam && id === appParam) return pkgParam.replace(/\/+$/, "");
   return `${api}/${id}`;
 }
 
-async function loadPkg() {
-  const base = currentPkg;
+// Fetch + sha256-verify + instantiate one package's ui.wasm. Returns the
+// guest handle; the caller caches it per app.
+async function loadPkg(base) {
   log("fetch", `GET ${base}/manifest.json`);
-  const manifest = await (await fetch(`${base}/manifest.json`)).json();
+  const mr = await fetch(`${base}/manifest.json`);
+  if (!mr.ok) throw new Error(`manifest ${mr.status}: ${await mr.text()}`);
+  const manifest = await mr.json();
   document.getElementById("m-pkg").innerHTML =
     `Package: <b>${base}</b> — id=<b>${manifest.id}</b> abi=<b>${manifest.abi}</b> v${manifest.version}`;
 
   log("fetch", `GET ${base}/ui/ui.wasm`);
   const wasmResp = await fetch(`${base}/ui/ui.wasm`);
+  if (!wasmResp.ok) throw new Error(`ui.wasm ${wasmResp.status}`);
   const wasmBytes = await wasmResp.arrayBuffer();
   const n = wasmBytes.byteLength;
   const hash = await sha256hex(wasmBytes);
@@ -231,14 +421,20 @@ async function loadPkg() {
   if (!match) throw new Error("ui.wasm sha256 does not match manifest");
 
   log("wasm", `WebAssembly.instantiate(${n} bytes)`);
-  await instantiate(wasmBytes);
+  return instantiate(wasmBytes);
 }
 
-async function getState() {
-  const r = await fetch(`${api}/rooms/${room}/apps/${currentApp}/state`);
-  if (r.status === 404) return { rev: 0, trees: {} }; // app not registered yet
-  if (!r.ok) throw new Error(`state ${r.status}: ${await r.text()}`);
-  return r.json(); // {rev, trees}
+// The app's UI guest, cached by id+pkg: reselecting an app reuses the
+// instantiated module instead of refetching and re-verifying ui.wasm.
+// Returns the guest handle — the caller assigns the global `guest` only
+// after winning the selectApp race, so a slow fetch for a superseded app
+// can never clobber the active one.
+async function ensureGuest(id, pkgBase) {
+  const hit = guestCache.get(id);
+  if (hit && hit.pkg === pkgBase) return hit.guest;
+  const g = await loadPkg(pkgBase);
+  guestCache.set(id, { pkg: pkgBase, guest: g });
+  return g;
 }
 
 function buildReq(action) {
@@ -253,7 +449,7 @@ function buildReq(action) {
 }
 
 async function postAction(action) {
-  const r = await fetch(`${api}/rooms/${room}/apps/${currentApp}/action`, {
+  const r = await fetch(`${api}/rooms/${room}/apps/${encodeURIComponent(currentApp)}/action`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(buildReq(action)),
@@ -267,29 +463,19 @@ async function postAction(action) {
 async function selectApp(id) {
   const seq = ++appSeq;
   currentApp = id;
-  currentPkg = pkgFor(id);
-  stateReady = false;
-  pendingChanges = [];
-  trees = {};
-  localRev = 0;
   prevRoot = null; rootEl = null;   // force full rebuild for the new app
   renderApps();
   paintStats();
   try {
-    log("app", `select ${id} — pkg ${currentPkg}`);
-    const [, st] = await Promise.all([loadPkg(), getState()]);
+    const pkgBase = pkgFor(id);
+    log("app", `select ${id} — pkg ${pkgBase}`);
+    // State mirror is per-domain (ensureDomain fetches only when cold);
+    // the UI guest is cached per app+pkg. Switching apps touches neither.
+    const [g] = await Promise.all([ensureGuest(id, pkgBase), ensureDomain(id)]);
     if (seq !== appSeq) return; // superseded by a newer selection
-    trees = st.trees || {};
-    localRev = st.rev || 0;
-    stateReady = true;
-    // Flush changes that arrived while the snapshot was in flight. Ops are
-    // absolute set/delete so re-applying an already-committed change is a
-    // no-op; rev ordering is preserved by arrival order.
-    const queued = pendingChanges;
-    pendingChanges = [];
-    for (const m of queued) applyChanges(m);
-    rerender(`state rev=${localRev}`);
-    log("done", `${id} ready — ${mode} mode, ${Object.keys(trees).length} tree paths`);
+    guest = g;
+    rerender(`state rev=${currentRev()}`);
+    log("done", `${id} ready — ${mode} mode, ${Object.keys(currentTrees()).length} tree paths`);
   } catch (e) {
     if (seq !== appSeq) return;
     fail(`select ${id} failed: ${e.message || e}`);
@@ -300,44 +486,159 @@ async function selectApp(id) {
 
 function renderApps() {
   appsEl.textContent = "";
-  if (mode === "websocket" && apps.length) {
-    for (const a of apps) {
-      const wrap = document.createElement("span");
-      const b = el("button", "app-btn" + (a.id === currentApp ? " active" : ""));
-      b.textContent = a.id;
-      b.onclick = () => selectApp(a.id);
-      const pkgUrl = (a.pkg || `${api}/${a.id}`).replace(/\/+$/, "");
-      if (/^https?:/i.test(pkgUrl)) {
-        const link = document.createElement("a");
-        link.href = pkgUrl;
-        link.textContent = "pkg";
-        link.target = "_blank";
-        link.rel = "noopener";
-        wrap.append(b, link);
-      } else {
-        wrap.append(b);
-      }
-      appsEl.appendChild(wrap);
+  const inst = installedList();
+  const ids = new Set(inst.map(a => a.id));
+  const chips = inst.slice();
+  // HTTP fallback may view an app the room registry doesn't list — give
+  // it a chip anyway so the selection stays visible (no uninstall ×).
+  if (currentApp && !ids.has(currentApp)) chips.push({ id: currentApp, pkg: null });
+  chips.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  if (!chips.length) {
+    const msg = mode === "connecting" ? "connecting…"
+      : mode === "websocket" && !roomReady() ? "syncing room state…"
+      : "no apps installed — install one in the store";
+    appsEl.appendChild(el("span", "meta", msg));
+    return;
+  }
+  for (const { id, pkg } of chips) {
+    const wrap = document.createElement("span");
+    const b = el("button", "app-btn" + (id === currentApp ? " active" : ""));
+    b.textContent = id;
+    b.onclick = () => selectApp(id);
+    wrap.appendChild(b);
+    if (ids.has(id)) {
+      const x = el("button", "app-btn app-uninstall", "×");
+      x.title = `uninstall ${id}`;
+      x.onclick = () => uninstallApp(id);
+      wrap.appendChild(x);
     }
-  } else {
-    const chip = el("span", "meta");
-    chip.append("app: ");
-    const strong = document.createElement("b");
-    strong.textContent = currentApp || appParam;
-    chip.append(strong);
-    if (mode === "http") chip.append(" — http mode, room app list unavailable");
-    appsEl.appendChild(chip);
+    const pkgUrl = String(pkg || pkgFor(id) || "").replace(/\/+$/, "");
+    if (/^https?:/i.test(pkgUrl)) {
+      const link = document.createElement("a");
+      link.href = pkgUrl;
+      link.textContent = "pkg";
+      link.target = "_blank";
+      link.rel = "noopener";
+      wrap.appendChild(link);
+    }
+    appsEl.appendChild(wrap);
+  }
+}
+
+// ================= store (PT-0007 static registry) =================
+// The registry is a static catalog: GET {registryBase}/index.json ->
+// entries [{id, version, pkg_base}]. Install goes through the room's
+// managed domain (POST /rooms/{room}/apps); the resulting room-domain
+// `changes` frame — or the explicit resync below — updates the chips.
+async function loadRegistry() {
+  try {
+    // no-cache: latest-only registries change per deploy and this page
+    // is a demo — show the freshest catalog, not a stale cached index.
+    const r = await fetch(`${registryBase}/index.json`, { cache: "no-cache" });
+    if (!r.ok) throw new Error(`index.json ${r.status}`);
+    const doc = await r.json();
+    registryEntries = Array.isArray(doc && doc.entries) ? doc.entries : [];
+    registryError = null;
+    log("store", `registry ${registryBase} — ${registryEntries.length} entries`);
+  } catch (e) {
+    registryEntries = [];
+    registryError = e.message || String(e);
+    log("store", `registry fetch failed: ${registryError}`);
+  }
+  renderStore();
+}
+
+function renderStore() {
+  storeEl.textContent = "";
+  const head = el("div", "store-head");
+  head.appendChild(el("span", "store-title", `Store — ${registryBase}`));
+  if (registryError) head.appendChild(el("span", "bad", `(${registryError})`));
+  storeEl.appendChild(head);
+  if (!registryEntries.length) {
+    if (!registryError) storeEl.appendChild(el("div", "meta", "loading store…"));
+    return;
+  }
+  const inst = new Set(installedList().map(a => a.id));
+  for (const e of registryEntries) {
+    const row = el("div", "store-row");
+    const id = e && typeof e.id === "string" ? e.id : "?";
+    // All remote strings go through textContent — never innerHTML.
+    row.appendChild(el("span", "store-id", id));
+    if (e && e.version != null) row.appendChild(el("span", "store-ver", `v${e.version}`));
+    if (e && typeof e.pkg_base === "string" && e.pkg_base) {
+      row.appendChild(el("span", "store-pkg", e.pkg_base));
+    }
+    if (inst.has(id)) {
+      row.appendChild(el("span", "meta ok", "installed"));
+    } else {
+      const b = el("button", "app-btn", "install");
+      b.onclick = () => installApp(e);
+      row.appendChild(b);
+    }
+    storeEl.appendChild(row);
+  }
+}
+
+// Install = a host operation on the managed room domain: the server
+// verifies the package (manifest + sha256 of server.wasm/ui.wasm from
+// --packages-dir) before committing `apps/{id}`; clients then fetch
+// ui.wasm from the recorded pkg URL and verify it themselves.
+async function installApp(entry) {
+  const id = entry && entry.id;
+  if (typeof id !== "string" || !id) return;
+  log("store", `install ${id} …`);
+  try {
+    const r = await fetch(`${api}/rooms/${room}/apps`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ app: id }),   // pkg resolved server-side
+    });
+    const text = await r.text();
+    let v = null;
+    try { v = JSON.parse(text); } catch (_) {}
+    if (!r.ok) {
+      const msg = (v && (v.error || v.message)) || text || `HTTP ${r.status}`;
+      fail(`install ${id}: ${msg}`);
+      log("store", `install ${id} failed — ${msg}`);
+      renderStore();
+      return;
+    }
+    log("store", `install ${id} ok — room rev ${v && v.rev}`);
+    // The room-domain `changes` broadcast folds in on its own; this
+    // resync makes the outcome deterministic even if the frame lags.
+    syncDomain(ROOM_DOMAIN).catch(() => {});
+  } catch (e) {
+    fail(`install ${id}: ${e.message || e}`);
+  }
+}
+
+// Uninstall deletes the `apps/{id}` registry path, bumps the room rev and
+// destroys the app's guest domain server-side (PT-0008 MVP: state loss).
+async function uninstallApp(id) {
+  log("store", `uninstall ${id} …`);
+  try {
+    const r = await fetch(`${api}/rooms/${room}/apps/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const text = await r.text();
+    if (!r.ok) {
+      fail(`uninstall ${id}: ${text || `HTTP ${r.status}`}`);
+      log("store", `uninstall ${id} failed — ${r.status}`);
+      return;
+    }
+    log("store", `uninstall ${id} ok`);
+    syncDomain(ROOM_DOMAIN).catch(() => {});
+  } catch (e) {
+    fail(`uninstall ${id}: ${e.message || e}`);
   }
 }
 
 // ================= websocket transport =================
 // Wire protocol:
-//   server -> {"type":"hello","room":..,"client_id":..,"apps":[{id,pkg}]}
+//   server -> {"type":"hello","room":..,"client_id":..,"room_rev":N,"apps":[{id,pkg}]}
 //   client -> {"type":"identify","name":..}            (display name, after hello)
 //   client -> {"type":"action","app":..,"req":<RunRequest body>}
 //   server -> {"type":"presence_state","members":[{client_id,"name"?}]}
 //   server -> {"type":"presence","event":"join"|"leave","client_id":..,"name"?}
-//   server -> {"type":"changes","app":..,"rev":N,"changes":[{path,op}]}
+//   server -> {"type":"changes","domain":..,"app":..(deprecated),"rev":N,"changes":[{path,op}]}
 //   server -> {"type":"action_result","app":..,"ok":bool,"rev":N,"output"|"error"}
 function wsUrl() {
   return api.replace(/^http/i, "ws") + `/rooms/${room}/ws`;
@@ -398,25 +699,28 @@ function onHello(m) {
   wsState = "connected";
   clientId = typeof m.client_id === "string" ? m.client_id : null;
   apps = Array.isArray(m.apps) ? m.apps : [];
-  log("hello", `room=${m.room} client=${clientId} apps=[${apps.map(a => a.id).join(", ")}]`);
+  log("hello", `room=${m.room} client=${clientId} room_rev=${m.room_rev} apps=[${apps.map(a => a.id).join(", ")}]`);
   if (clientId && user) {
     // Self-declared display name (PT-0009): the server records it for
     // presence and re-broadcasts a `presence` join carrying it. The
     // session id itself is never sent back — the socket implies it.
     try { ws.send(JSON.stringify({ type: "identify", name: user })); } catch (_) {}
   }
-  renderApps();
   paintStats();
-  const known = apps.some(a => a.id === currentApp);
-  if (!currentApp || !known) {
-    // Auto-select ?app= when the room offers it, else the first app.
-    const want = apps.some(a => a.id === appParam)
-      ? appParam
-      : (apps.length ? apps[0].id : appParam);
-    selectApp(want);
+  // PT-0008: hello.room_rev lets a client already holding that rev skip
+  // the room-domain snapshot; a mismatch (or first connect) refetches.
+  const rm = roomMirror();
+  if (rm && rm.ready && typeof m.room_rev === "number" && m.room_rev === rm.rev) {
+    syncInstalled();
+    afterRoomSync();
   } else {
-    // (Re)sync committed state after (re)connect; user selection kept.
-    selectApp(currentApp);
+    syncDomain(ROOM_DOMAIN).then(afterRoomSync);
+  }
+  // Reconnect: frames broadcast while the socket was down are lost, so
+  // every mirror we already hold is refetched (per-domain resync). On the
+  // first hello `domains` is empty and this is a no-op.
+  for (const [d, mir] of domains) {
+    if (d !== ROOM_DOMAIN && mir.ready) syncDomain(d).catch(() => {});
   }
 }
 
@@ -454,7 +758,7 @@ function onActionResult(m) {
 
 // proto::ChangeOp JSON: Set(v) -> {"set": v}; Delete -> "delete" (unit
 // variant). Accept the {"delete": ..} object form too for robustness.
-function applyChange(ch) {
+function applyChange(trees, ch) {
   const op = ch && ch.op;
   const path = ch && ch.path;
   if (typeof path !== "string") return;
@@ -467,19 +771,45 @@ function applyChange(ch) {
   }
 }
 
-function applyChanges(m) {
+// Fold one `changes` frame into its domain mirror. Frames at or below the
+// mirror's rev were already applied (e.g. the idempotent no-op install
+// broadcast); a rev ahead by more than one means lost commits -> per-domain
+// resync. Only the tagged domain is touched — other mirrors never stall.
+function applyFrame(domain, f) {
+  const m = getMirror(domain);
+  const rev = typeof f.rev === "number" ? f.rev : null;
+  if (m.ready) {
+    if (rev != null && rev <= m.rev) return 0;
+    if (rev != null && rev > m.rev + 1) {
+      resyncDomain(domain);
+      return 0;
+    }
+  }
   let n = 0;
-  for (const ch of m.changes || []) { applyChange(ch); n++; }
-  if (m.rev != null) localRev = m.rev;
+  for (const ch of f.changes || []) { applyChange(m.trees, ch); n++; }
+  if (rev != null) m.rev = rev;
   stats.changes += n;
+  if (domain === ROOM_DOMAIN) syncInstalled();
+  if (domain === currentApp) rerender(`changes ${domain} rev=${m.rev} (${n} ops)`);
   return n;
 }
 
-function onChanges(m) {
-  if (!m || m.app !== currentApp) return; // other apps resync on select
-  if (!stateReady) { pendingChanges.push(m); return; }
-  const n = applyChanges(m);
-  rerender(`changes rev=${localRev} app=${m.app} (${n} ops)`);
+function onChanges(f) {
+  if (!f || typeof f !== "object") return;
+  // PT-0008: `domain` tags the sync domain; `app` is the deprecated
+  // pre-PT-0008 field carrying the same value — accept either.
+  const domain = typeof f.domain === "string" ? f.domain
+    : (typeof f.app === "string" ? f.app : null);
+  if (!domain) { log("ws", "changes frame without domain/app ignored"); return; }
+  const m = getMirror(domain);
+  if (!m.ready) {
+    // First delta for this domain: queue it and warm the mirror — the
+    // snapshot fetch flushes the queue rev-checked.
+    m.pending.push(f);
+    ensureDomain(domain).catch(() => {});
+    return;
+  }
+  applyFrame(domain, f);
 }
 
 function startHttp(reason) {
@@ -487,13 +817,14 @@ function startHttp(reason) {
   mode = "http";
   wsState = "—";
   log("mode", `websocket unavailable (${reason}) — HTTP fallback: POST action + GET state per update`);
+  syncDomain(ROOM_DOMAIN).then(afterRoomSync);
   renderApps();
   paintStats();
-  selectApp(appParam);
 }
 
 // ================= actions =================
 async function sendAction(action) {
+  if (!currentApp) { fail("no app selected"); return; }
   log("action", JSON.stringify(action));
   if (mode === "websocket" && ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: "action", app: currentApp, req: buildReq(action) }));
@@ -511,18 +842,27 @@ async function sendAction(action) {
   }
 }
 
+// HTTP fallback refresh: refetch only the current app's domain.
 async function refresh() {
-  const st = await getState();
-  trees = st.trees || {};
-  localRev = st.rev || 0;
-  rerender(`state rev=${localRev}`);
+  await syncDomain(currentApp);
+  rerender(`refresh rev=${currentRev()}`);
 }
 
 function rerender(reason) {
-  if (!guest) return;
-  const scene = callFrame({ user, now: Date.now(), trees });
+  if (!guest || !currentApp) return;
+  // During an app switch `guest` can still be the previous app's module —
+  // don't feed it the new app's trees.
+  const cached = guestCache.get(currentApp);
+  if (!cached || cached.guest !== guest) return;
+  let scene;
+  try {
+    scene = callFrame({ user, now: Date.now(), trees: currentTrees() });
+  } catch (e) {
+    fail(`frame ${currentApp}: ${e.message || e}`);
+    return;
+  }
   renderScene(scene);
-  log("frame", `${reason} — ${Object.keys(trees).length} tree paths`);
+  log("frame", `${reason} — ${Object.keys(currentTrees()).length} tree paths`);
 }
 
 // ================= scene renderer: keyed diff =================
@@ -760,6 +1100,7 @@ sceneObserver.observe(sceneEl, { childList: true, subtree: true, characterData: 
 
 // ================= boot =================
 paintStats();
+loadRegistry();
 connectWs();
 </script>
 </body>
