@@ -1,6 +1,6 @@
 [package]
 name = "app-client"
-description = "Sans-I/O client session for wasm app packages: mirrored committed trees plus the UI guest frame/action loop."
+description = "Sans-I/O client session for wasm app packages: PT-0008 scoped sync-domain mirrors plus the per-app UI guest frame/action loop."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
