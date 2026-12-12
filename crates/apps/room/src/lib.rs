@@ -83,11 +83,16 @@ async fn route(req: Request, env: Env) -> Result<Response> {
     // Static pages, no DO hop: `/` landing, `/demo` the ui-demo client.
     // Same-origin serving lets the demo default its api base to
     // location.origin and hit this worker's /rooms/{room}/... routes.
-    if req.method() == Method::Get {
-        match url.path() {
-            "/" => return html_response(LANDING_HTML),
-            "/demo" | "/demo/" => return html_response(DEMO_HTML),
-            _ => {}
+    if matches!(req.method(), Method::Get | Method::Head) {
+        let html = match url.path() {
+            "/" => Some(LANDING_HTML),
+            "/demo" | "/demo/" => Some(DEMO_HTML),
+            _ => None,
+        };
+        if let Some(html) = html {
+            // HEAD gets the headers, not the body.
+            let body = if req.method() == Method::Head { "" } else { html };
+            return html_response(body);
         }
     }
     // /rooms/{room}/... → forward to the DO with the prefix stripped.
