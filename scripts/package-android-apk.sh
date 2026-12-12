@@ -8,6 +8,7 @@ set -euo pipefail
 
 ndk_out="$1"
 out_apk="$2"
+mkdir -p "$(dirname "$out_apk")"
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 manifest="$repo_root/mobile/android-demo/AndroidManifest.xml"
 
