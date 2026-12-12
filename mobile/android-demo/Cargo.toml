@@ -1,5 +1,8 @@
 [workspace]
 
+[workspace.dependencies]
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+
 [package]
 name = "android-demo"
 version = "0.1.0"
@@ -25,6 +28,7 @@ crate-type = ["cdylib"]
 # redirected to the same source via [patch] so there is exactly one gpui in
 # the tree.
 [dependencies]
+tungstenite = { workspace = true }
 gpui = { git = "https://github.com/idnwit/gpui", rev = "dacd8860e148201b972c7b276a5d49b8355582b7" }
 gpui_platform_android = { path = "vendor/gpui_platform_android" }
 ui-gpui = { path = "../../crates/adapters/ui-gpui" }

@@ -4,9 +4,10 @@
 //! the selected app's package (`manifest.json` + `ui/ui.wasm`, sha256
 //! verified against the manifest), instantiates the UI guest on wasmi and
 //! renders each `frame` scene through [`ui_gpui::SceneView`]. Button taps
-//! POST the action to the room and re-render from the returned changes —
-//! the same flow as `web/ui-demo`, minus the WebSocket (HTTP only for the
-//! MVP). A request log under the scene records every step.
+//! send actions over the room WebSocket (HTTP POST when disconnected).
+//! Incoming PT-0008 changes update the scope mirror on the GPUI thread;
+//! revision gaps refetch HTTP state before reframing. PT-0009 presence
+//! and action results appear in the request log. Local ws:// only.
 //!
 //! Config comes from env vars (unset on device → defaults): `APP_API`
 //! room+package base (default `http://10.0.2.2:8099`, the emulator→host
@@ -19,12 +20,16 @@
 
 #![cfg(target_os = "android")]
 
-use app_client::{ActionOutcome, AppClient};
+#[path = "../../realtime.rs"]
+mod realtime;
+
+use app_client::{ActionOutcome, ScopeClient};
 use gpui::{
     Context, ElementId, Entity, Render, SharedString, Window, WindowOptions, div, prelude::*, rgb,
 };
 use host_wasmi::Wasmi;
 use proto::{Ctx, Manifest, Node, Role, RunRequest, Scene};
+use realtime::Realtime;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -74,8 +79,9 @@ struct DemoView {
     agent: ureq::Agent,
     /// Shared wasmi engine; each app gets a fresh guest instance.
     rt: Option<Wasmi>,
-    /// Mirrored committed trees + the UI guest ([`AppClient`]).
-    client: AppClient,
+    /// Per-domain committed mirrors and UI guests ([`ScopeClient`]).
+    scope: ScopeClient,
+    realtime: Realtime,
     scene: Entity<SceneView>,
     apps: Vec<CatalogApp>,
     /// Request log lines, oldest first (render shows the tail).
@@ -84,7 +90,8 @@ struct DemoView {
 
 impl DemoView {
     fn new(cfg: Config, cx: &mut Context<Self>) -> Self {
-        let client = AppClient::new(cfg.user.clone());
+        let scope = ScopeClient::new(cfg.room.clone(), cfg.user.clone());
+        let realtime = Realtime::connect(&cfg.api, &cfg.room, "android");
         let weak = cx.entity().downgrade();
         let handler: ActionHandler = Rc::new(move |action, app| {
             let _ = weak.update(app, |view, cx| view.on_scene_action(action, cx));
@@ -99,12 +106,41 @@ impl DemoView {
                     .build(),
             ),
             rt: Wasmi::new().ok(),
-            client,
+            scope,
+            realtime,
             scene,
             apps: Vec::new(),
             log: Vec::new(),
         };
         view.boot(cx);
+        cx.spawn(async |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                if weak
+                    .update(cx, |view, cx| {
+                        let logs = view.realtime.drain(
+                            &mut view.scope,
+                            &view.agent,
+                            &view.cfg.api,
+                            &view.app,
+                        );
+                        if !logs.is_empty() {
+                            for log in logs {
+                                view.push_log(log);
+                            }
+                            view.refresh_scene(cx);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         view
     }
 
@@ -187,11 +223,11 @@ impl DemoView {
         format!("{}/{}", self.cfg.api, id)
     }
 
-    /// Switches the session to app `id`: fresh client state, package load
+    /// Switches the session to app `id`: per-domain mirror, package load
     /// (manifest → ui.wasm → sha256 → wasmi), room state, first frame.
     fn select_app(&mut self, id: &str, cx: &mut Context<Self>) {
         self.app = id.to_string();
-        self.client = AppClient::new(self.cfg.user.clone());
+        self.scope.ensure_app(id);
         let pkg = self.pkg_for(id);
         if let Err(e) = self.load_pkg(&pkg) {
             self.push_log(format!("load {id} failed: {e}"));
@@ -202,14 +238,19 @@ impl DemoView {
         self.push_log(format!("pkg {id} ready"));
         let state_url = format!("{}/rooms/{}/apps/{}/state", self.cfg.api, self.cfg.room, id);
         match self.http_get(&state_url) {
-            Ok(body) => match self.client.apply_state_response(&body) {
-                Ok(()) => self.push_log(format!("GET state -> rev={}", self.client.rev())),
+            Ok(body) => match self.scope.ensure_app(&self.app).apply_state_response(&body) {
+                Ok(()) => self.push_log(format!(
+                    "GET state -> rev={}",
+                    self.scope.app(&self.app).map_or(0, |app| app.rev())
+                )),
                 Err(e) => self.push_log(format!("state decode: {e}")),
             },
             // 404 = app never dispatched: same empty-trees fallback the
             // shell and ui-demo use.
             Err(ureq::Error::StatusCode(404)) => {
-                self.client.set_state(BTreeMap::new(), 0);
+                self.scope
+                    .ensure_app(&self.app)
+                    .set_state(BTreeMap::new(), 0);
                 self.push_log("GET state -> 404, empty trees".to_string());
             }
             Err(e) => self.push_log(format!("GET state failed: {e}")),
@@ -252,33 +293,36 @@ impl DemoView {
             .rt
             .as_mut()
             .ok_or_else(|| "wasm runtime unavailable".to_string())?;
-        self.client.load_ui(rt, &wasm).map_err(|e| e.to_string())?;
+        self.scope
+            .ensure_app(&self.app)
+            .load_ui(rt, &wasm)
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    /// Scene button tap: POST the action to the room, fold the response
-    /// into the mirrored trees and re-frame.
+    /// Scene button tap: prefer WS; otherwise POST, fold and re-frame.
     fn on_scene_action(&mut self, action: &Value, cx: &mut Context<Self>) {
         self.push_log(format!(
             "action {}",
             serde_json::to_string(action).unwrap_or_default()
         ));
         match self.post_action(action) {
-            Ok(ActionOutcome::Applied { rev }) => {
+            Ok(Some(ActionOutcome::Applied { rev })) => {
                 self.push_log(format!("POST action -> rev={rev}"));
             }
-            Ok(ActionOutcome::Rejected { error }) => {
+            Ok(Some(ActionOutcome::Rejected { error })) => {
                 self.push_log(format!("POST action rejected: {error}"));
             }
+            Ok(None) => self.push_log("WS action sent"),
             Err(e) => self.push_log(format!("POST action failed: {e}")),
         }
         self.refresh_scene(cx);
         cx.notify();
     }
 
-    /// `POST {api}/rooms/{room}/apps/{app}/action` with a [`RunRequest`]
-    /// body, then folds the response into the client mirror.
-    fn post_action(&mut self, action: &Value) -> Result<ActionOutcome, String> {
+    /// Sends a [`RunRequest`] via WS, or HTTP when the socket is down.
+    /// `None` means queued over WS; HTTP responses fold into the mirror.
+    fn post_action(&mut self, action: &Value) -> Result<Option<ActionOutcome>, String> {
         let url = format!(
             "{}/rooms/{}/apps/{}/action",
             self.cfg.api, self.cfg.room, self.app
@@ -292,6 +336,12 @@ impl DemoView {
             },
             action: action.clone(),
         };
+        if self
+            .realtime
+            .send(serde_json::json!({"type":"action", "app":self.app, "req":req}).to_string())
+        {
+            return Ok(None);
+        }
         let mut resp = self
             .agent
             .post(&url)
@@ -301,14 +351,16 @@ impl DemoView {
             .body_mut()
             .read_to_vec()
             .map_err(|e| format!("read body: {e}"))?;
-        self.client
+        self.scope
+            .ensure_app(&self.app)
             .apply_action_response(&body)
+            .map(Some)
             .map_err(|e| e.to_string())
     }
 
     /// Re-frames the current app and swaps the scene in.
     fn refresh_scene(&mut self, cx: &mut Context<Self>) {
-        match self.client.frame(now_ms()) {
+        match self.scope.ensure_app(&self.app).frame(now_ms()) {
             Ok(scene) => self.set_scene(scene, cx),
             Err(e) => self.push_log(format!("frame: {e}")),
         }
@@ -382,7 +434,7 @@ impl Render for DemoView {
                     .child(div().text_xs().text_color(rgb(0x8b949e)).child(format!(
                         "{} · rev {} · room {} · {}",
                         self.app,
-                        self.client.rev(),
+                        self.scope.app(&self.app).map_or(0, |app| app.rev()),
                         self.cfg.room,
                         self.cfg.api
                     ))),

@@ -35,6 +35,10 @@ struct Args {
     /// Run one load/frame/action cycle without opening a window.
     #[arg(long)]
     headless: bool,
+    /// Exercise the room WebSocket once without a window: connect, send
+    /// one action, print frames until its `action_result`.
+    #[arg(long)]
+    headless_ws: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -48,6 +52,9 @@ fn main() -> anyhow::Result<()> {
     };
     if args.headless {
         return shell::headless(&shell_args);
+    }
+    if args.headless_ws {
+        return shell::headless_ws(&shell_args);
     }
     shell::run(shell_args)
 }

@@ -19,16 +19,23 @@
 //! - `GET  /rooms/{room}/apps/{app}/state`  → `{rev, trees}`
 //! - `POST /rooms/{room}/apps/{app}/action` body [`RunRequest`] → `RunOutput` + `rev`
 //! - `GET  /rooms/{room}/apps/{app}/frame?user=&now=` → [`proto::Scene`] JSON
+//! - `GET  /rooms/{room}/ws`                → WebSocket realtime channel
+//!   (PT-0009), the same protocol web-demo serves: `hello` +
+//!   `presence_state` on connect, a `changes` broadcast after every
+//!   commit (guest domain for actions, managed domain for
+//!   install/uninstall) and `action` / `identify` inbound frames.
 //!
 //! Guests load lazily on first use and are cached for the DO's lifetime;
 //! committed state persists in DO storage and is restored into fresh guest
-//! instances after hibernation. There is no WebSocket channel — HTTP
-//! commits have no fan-out here (PT-0008 deltas are web-demo only for now).
+//! instances after hibernation. The WebSocket channel runs on the DO
+//! hibernation API: each socket's identity (`client_id`, display name)
+//! lives in its attachment, so the roster rebuilds from
+//! `get_web_sockets()` alone and survives DO sleep with no extra state.
 
 use app_host::{Limits, WasmInstance, WasmRuntime};
-use proto::{Manifest, RunRequest};
-use room_core::{ROOM_DOMAIN, Room, RoomError};
-use serde_json::json;
+use proto::{Change, Manifest, RunOutput, RunRequest};
+use room_core::{Dispatch, ROOM_DOMAIN, Room, RoomError};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -36,6 +43,10 @@ use std::rc::Rc;
 use worker::*;
 
 const STATE_KEY: &str = "room";
+/// DO-storage key of the WebSocket session counter (PT-0009): the
+/// transport-issued `client_id` is `c{n}` with `n` from this counter —
+/// persisted so hibernation never reuses an id the roster already saw.
+const WS_SEQ_KEY: &str = "ws_seq";
 /// Fallback package base when `PACKAGE_BASE` is unset: the PT-0007
 /// static registry's `apps/` prefix on GitHub Pages, so
 /// `{base}/{app}/manifest.json` resolves `apps/<id>/manifest.json` and
@@ -91,9 +102,20 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         };
         if let Some(html) = html {
             // HEAD gets the headers, not the body.
-            let body = if req.method() == Method::Head { "" } else { html };
+            let body = if req.method() == Method::Head {
+                ""
+            } else {
+                html
+            };
             return html_response(body);
         }
+    }
+    // /rooms/{room}/ws → WebSocket upgrade, forwarded to the DO with the
+    // prefix KEPT: the DO reads the room name from the path itself.
+    if segs.len() == 3 && segs[0] == "rooms" && segs[2] == "ws" {
+        let ns = env.durable_object("ROOM")?;
+        let stub = ns.id_from_name(segs[1])?.get_stub()?;
+        return stub.fetch_with_request(req).await;
     }
     // /rooms/{room}/... → forward to the DO with the prefix stripped.
     // Covers /apps/{app}/..., /apps (install) and /state (managed room
@@ -141,10 +163,10 @@ async fn forward(stub: Stub, mut req: Request, room: &str) -> Result<Response> {
 
 /// One room: committed [`Room`] state plus live server/UI guest instances.
 ///
-/// All mutation is synchronous inside `fetch` (wasmi calls never await), so
-/// the only interleaving point is `storage.put` — two concurrent actions
-/// could theoretically persist out of order. The MVP accepts this; the
-/// WebSocket single-channel phase removes it structurally.
+/// All mutation is synchronous inside `fetch`/`websocket_message` (wasmi
+/// calls never await), so the only interleaving point is `storage.put` —
+/// two concurrent actions could theoretically persist out of order. The
+/// MVP accepts this.
 #[durable_object]
 struct RoomDO {
     room: Rc<RefCell<Room>>,
@@ -194,6 +216,11 @@ impl DurableObject for RoomDO {
             .map(str::to_string)
             .collect();
         let method = req.method();
+        // `/rooms/{room}/ws` arrives unstripped (the worker keeps the
+        // prefix so the room name reaches the DO).
+        if method == Method::Get && segs.len() == 3 && segs[0] == "rooms" && segs[2] == "ws" {
+            return self.ws_connect(&segs[1]).await;
+        }
         // Managed-domain routes (PT-0008), stripped of `/rooms/{room}`:
         // `/state`, `/apps` (install) and `/apps/{app}` (uninstall).
         match (method.as_ref(), segs.first().map(String::as_str)) {
@@ -221,6 +248,47 @@ impl DurableObject for RoomDO {
             ("GET", "frame") => self.frame(&app, &url).await,
             _ => Response::error("not found", 404),
         }
+    }
+
+    /// One inbound frame on a hibernated socket (PT-0009). Text frames
+    /// carry the JSON protocol (`action`, `identify`); binary frames
+    /// carry nothing and are ignored.
+    async fn websocket_message(
+        &self,
+        ws: WebSocket,
+        message: WebSocketIncomingMessage,
+    ) -> Result<()> {
+        let WebSocketIncomingMessage::String(text) = message else {
+            return Ok(());
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            return ws_error(&ws, "invalid json");
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some("action") => self.ws_action(&ws, &value).await,
+            Some("identify") => self.ws_identify(&ws, &value),
+            _ => ws_error(&ws, "unknown message type"),
+        }
+    }
+
+    /// Socket closed: read the identity back out of the attachment and
+    /// broadcast `presence` `leave` (PT-0009).
+    async fn websocket_close(
+        &self,
+        ws: WebSocket,
+        _code: usize,
+        _reason: String,
+        _was_clean: bool,
+    ) -> Result<()> {
+        self.presence_leave(&ws);
+        Ok(())
+    }
+
+    /// Socket error: treat it as a leave — the runtime may not deliver a
+    /// close event, and a duplicated `leave` frame is harmless.
+    async fn websocket_error(&self, ws: WebSocket, _error: Error) -> Result<()> {
+        self.presence_leave(&ws);
+        Ok(())
     }
 }
 
@@ -275,6 +343,9 @@ impl RoomDO {
         if let Err(e) = self.persist().await {
             return Response::error(e, 500);
         }
+        // Managed-domain commit fan-out (PT-0008): WS watchers mirror
+        // `apps/{app}` exactly like web-demo's install route.
+        self.broadcast_domain(ROOM_DOMAIN, managed.rev, &managed.changes);
         Response::from_json(&json!({
             "rev": managed.rev,
             "changes": managed.changes,
@@ -297,6 +368,7 @@ impl RoomDO {
         if let Err(e) = self.persist().await {
             return Response::error(e, 500);
         }
+        self.broadcast_domain(ROOM_DOMAIN, u.rev, &u.changes);
         Response::from_json(&json!({
             "rev": u.rev,
             "changes": u.changes,
@@ -345,10 +417,14 @@ impl RoomDO {
     }
 
     async fn action(&self, req: &mut Request, app: &str) -> Result<Response> {
-        let body: RunRequest = match req.json().await {
+        let mut body: RunRequest = match req.json().await {
             Ok(b) => b,
             Err(e) => return Response::error(format!("bad request: {e}"), 400),
         };
+        // `ctx.now` is always server-stamped (PT-0009); `ctx.id`/`actor`
+        // still pass through self-declared over HTTP — the documented
+        // HTTP-identity gap, closed only on the WS channel.
+        body.ctx.now = Date::now().as_millis();
         if let Err(e) = self.ensure_guest(app, false).await {
             return Response::error(format!("load guest: {e}"), 502);
         }
@@ -371,6 +447,8 @@ impl RoomDO {
         if let Err(e) = self.persist().await {
             return Response::error(e, 500);
         }
+        // HTTP commits fan out to WS watchers exactly like WS ones.
+        self.broadcast_dispatch(app, &dispatch);
         Response::from_json(&value)
     }
 
@@ -459,6 +537,306 @@ impl RoomDO {
         };
         Ok((manifest, server, ui))
     }
+}
+
+/// Per-connection session identity issued by the transport (PT-0009),
+/// stored as the socket's hibernation attachment: `client_id` is
+/// server-assigned (`c{n}` per room) and is the only id stamped into
+/// `ctx.id`; `name` is the self-declared display name from `identify` —
+/// cosmetic, used for presence and as `ctx.actor`, never as `ctx.id`.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct WsAttachment {
+    /// Transport-issued session id for this connection in this room.
+    client_id: String,
+    /// Self-declared display name, `None` until `identify`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+/// `{"type":"action","app","req"}` client→server frame; serde ignores
+/// the `type` tag checked by the caller.
+#[derive(Debug, serde::Deserialize)]
+struct WsAction {
+    /// App id the action targets.
+    app: String,
+    /// Exactly [`RunRequest`].
+    req: RunRequest,
+}
+
+/// The `hello`/`presence` wire-protocol part of the DO (PT-0009).
+impl RoomDO {
+    /// `GET /rooms/{room}/ws` upgrade: accept the socket for hibernation,
+    /// issue its `client_id` from the persisted counter, store the
+    /// identity attachment, then send `hello` + `presence_state` and
+    /// broadcast `presence` `join` to every socket (joiner included).
+    async fn ws_connect(&self, room: &str) -> Result<Response> {
+        let pair = WebSocketPair::new()?;
+        let server = pair.server;
+        self.state.accept_web_socket(&server);
+        let storage = self.state.storage();
+        let n: u64 = storage.get(WS_SEQ_KEY).await?.unwrap_or(0) + 1;
+        storage.put(WS_SEQ_KEY, n).await?;
+        let client_id = format!("c{n}");
+        server.serialize_attachment(&WsAttachment {
+            client_id: client_id.clone(),
+            name: None,
+        })?;
+        let room_rev = self.room.borrow().room_domain().rev;
+        let apps = self.catalog().await;
+        server.send_with_str(
+            json!({
+                "type": "hello",
+                "room": room,
+                "client_id": client_id,
+                "room_rev": room_rev,
+                "apps": apps,
+            })
+            .to_string(),
+        )?;
+        server.send_with_str(
+            json!({ "type": "presence_state", "members": self.roster() }).to_string(),
+        )?;
+        self.broadcast(&presence_join(&client_id, None));
+        Response::from_websocket(pair.client)
+    }
+
+    /// The registry catalog for `hello`'s `apps` (PT-0007): the
+    /// `index.json` that sits next to `PACKAGE_BASE`'s `apps/` prefix —
+    /// `…/apps` → `…/index.json`, or `{base}/index.json` when there is
+    /// no `apps` suffix. Fetch failure degrades to an empty list: the
+    /// catalog must never break the upgrade.
+    async fn catalog(&self) -> Vec<Value> {
+        #[derive(serde::Deserialize)]
+        struct Index {
+            entries: Vec<Entry>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            id: String,
+            pkg_base: String,
+        }
+        let base = self.package_base.trim_end_matches('/');
+        let url = match base.strip_suffix("/apps") {
+            Some(prefix) => format!("{prefix}/index.json"),
+            None => format!("{base}/index.json"),
+        };
+        let Ok(mut index) = fetch_json::<Index>(&url).await else {
+            return Vec::new();
+        };
+        index.entries.sort_by(|a, b| a.id.cmp(&b.id));
+        index
+            .entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "pkg": e.pkg_base.trim_end_matches('/'),
+                    "source": "registry",
+                })
+            })
+            .collect()
+    }
+
+    /// Roster snapshot for `presence_state` (PT-0009): one
+    /// `{client_id, name?}` member per live socket, rebuilt from the
+    /// attachments so the roster needs no state of its own.
+    fn roster(&self) -> Vec<WsAttachment> {
+        self.state
+            .get_websockets()
+            .iter()
+            .filter_map(|ws| ws.deserialize_attachment::<WsAttachment>().ok().flatten())
+            .collect()
+    }
+
+    /// Reads `ws`'s identity attachment back — the socket→id mapping is
+    /// the attachment itself (PT-0009), surviving hibernation.
+    fn ws_identity(ws: &WebSocket) -> Option<WsAttachment> {
+        ws.deserialize_attachment::<WsAttachment>().ok().flatten()
+    }
+
+    /// Broadcasts `presence` `leave` for `ws`'s identity; a socket with
+    /// no attachment never joined the roster and fans out nothing.
+    fn presence_leave(&self, ws: &WebSocket) {
+        let Some(session) = Self::ws_identity(ws) else {
+            return;
+        };
+        self.broadcast(
+            &json!({
+                "type": "presence",
+                "event": "leave",
+                "client_id": session.client_id,
+            })
+            .to_string(),
+        );
+    }
+
+    /// Sends one already-encoded frame to every attached socket. Dead
+    /// sockets fail their send and are reaped by the runtime —
+    /// best-effort fan-out like web-demo (PT-0008 deltas).
+    fn broadcast(&self, text: &str) {
+        for ws in self.state.get_websockets() {
+            let _ = ws.send_with_str(text);
+        }
+    }
+
+    /// One domain's commit as a `changes` frame (PT-0008): `domain` tags
+    /// the sync domain — the app id for guest domains, [`ROOM_DOMAIN`]
+    /// for the managed domain. `app` repeats the same value for
+    /// pre-PT-0008 clients and is deprecated.
+    fn broadcast_domain(&self, domain: &str, rev: u64, changes: &[Change]) {
+        self.broadcast(
+            &json!({
+                "type": "changes",
+                "domain": domain,
+                // Deprecated pre-PT-0008 field: identical to `domain`.
+                "app": domain,
+                "rev": rev,
+                "changes": changes,
+            })
+            .to_string(),
+        );
+    }
+
+    /// `changes` fan-out for a finished dispatch: rejected actions
+    /// (`RunOutput::Err`) committed nothing, so they fan out nothing —
+    /// HTTP and WS dispatches are covered alike.
+    fn broadcast_dispatch(&self, app: &str, d: &Dispatch) {
+        if let RunOutput::Ok { changes } = &d.output {
+            self.broadcast_domain(app, d.rev, changes);
+        }
+    }
+
+    /// `{"type":"action","app","req"}`: dispatches through the shared
+    /// path with `ctx` re-stamped from the socket session (PT-0009) —
+    /// `ctx.id` is the transport `client_id`, `ctx.actor` the display
+    /// name or `client_id`, `ctx.now` server wall-clock ms; client
+    /// claims are discarded. `ctx.role` passes through: no auth layer
+    /// assigns roles yet. `action_result` goes to the sender only; a
+    /// committed dispatch additionally fans out `changes`.
+    async fn ws_action(&self, ws: &WebSocket, value: &Value) -> Result<()> {
+        let action: WsAction = match serde_json::from_value(value.clone()) {
+            Ok(a) => a,
+            Err(e) => {
+                // Claimed `action` but failed to decode: `action_result`
+                // `ok:false` when `app` is readable, else `error`.
+                let msg = format!("bad action: {e}");
+                return match value.get("app").and_then(Value::as_str) {
+                    Some(app) => ws_send(
+                        ws,
+                        json!({
+                            "type": "action_result",
+                            "app": app,
+                            "ok": false,
+                            "error": msg,
+                        }),
+                    ),
+                    None => ws_error(ws, &msg),
+                };
+            }
+        };
+        let WsAction { app, mut req } = action;
+        let fail = |error: String| {
+            ws_send(
+                ws,
+                json!({
+                    "type": "action_result",
+                    "app": app,
+                    "ok": false,
+                    "error": error,
+                }),
+            )
+        };
+        let Some(session) = Self::ws_identity(ws) else {
+            return ws_error(ws, "missing session attachment");
+        };
+        if !valid_app_id(&app) || app == ROOM_DOMAIN {
+            return fail(format!("bad app id `{app}`"));
+        }
+        req.ctx.id = session.client_id.clone();
+        req.ctx.actor = session.name.clone().unwrap_or(session.client_id);
+        req.ctx.now = Date::now().as_millis();
+        if let Err(e) = self.ensure_guest(&app, false).await {
+            return fail(format!("load guest: {e}"));
+        }
+        let result = {
+            let mut room = self.room.borrow_mut();
+            let mut guests = self.guests.borrow_mut();
+            let guest = guests.get_mut(&app).expect("guest ensured");
+            room.dispatch(&app, guest.as_mut(), req)
+        };
+        let dispatch = match result {
+            Ok(d) => d,
+            Err(e) => return fail(format!("dispatch: {e}")),
+        };
+        if let Err(e) = self.persist().await {
+            return fail(e);
+        }
+        self.broadcast_dispatch(&app, &dispatch);
+        let frame = match &dispatch.output {
+            RunOutput::Ok { .. } => json!({
+                "type": "action_result",
+                "app": app,
+                "ok": true,
+                "rev": dispatch.rev,
+                "output": dispatch.output,
+            }),
+            RunOutput::Err { error } => json!({
+                "type": "action_result",
+                "app": app,
+                "ok": false,
+                "error": error,
+            }),
+        };
+        ws_send(ws, frame)
+    }
+
+    /// `{"type":"identify","name"}`: records the self-declared display
+    /// name in the socket attachment, then re-broadcasts `presence`
+    /// `join` carrying it — join is an upsert keyed by `client_id`, so
+    /// every socket (sender included) refines the member entry (PT-0009).
+    fn ws_identify(&self, ws: &WebSocket, value: &Value) -> Result<()> {
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(|n| n.chars().take(128).collect::<String>());
+        let Some(name) = name else {
+            return ws_error(ws, "identify needs a non-empty `name`");
+        };
+        let Some(mut session) = Self::ws_identity(ws) else {
+            return ws_error(ws, "missing session attachment");
+        };
+        session.name = Some(name);
+        ws.serialize_attachment(&session)?;
+        self.broadcast(&presence_join(&session.client_id, session.name.as_deref()));
+        Ok(())
+    }
+}
+
+/// The `presence` `join` frame for one member; `name` is omitted until
+/// `identify` sets it. Join is an upsert keyed by `client_id`, so a
+/// later join carrying `name` refines the roster entry (PT-0009).
+fn presence_join(client_id: &str, name: Option<&str>) -> String {
+    let mut frame = json!({
+        "type": "presence",
+        "event": "join",
+        "client_id": client_id,
+    });
+    if let Some(name) = name {
+        frame["name"] = json!(name);
+    }
+    frame.to_string()
+}
+
+/// Sends one JSON text frame to `ws`.
+fn ws_send(ws: &WebSocket, frame: Value) -> Result<()> {
+    ws.send_with_str(frame.to_string())
+}
+
+/// Sends the `{"type":"error"}` frame for a malformed client message.
+fn ws_error(ws: &WebSocket, msg: &str) -> Result<()> {
+    ws_send(ws, json!({ "type": "error", "error": msg }))
 }
 
 fn ui_key(app: &str) -> String {

@@ -115,7 +115,15 @@ cargo run -p shell -- --headless \
   --room http://localhost:8080 --room-name main \
   --app counter --pkg http://localhost:8080/counter --user ann
 
-# 5. Or open the GPUI window (same flags, drop --headless)
+#    Same, but over the room WebSocket (connect -> action -> changes)
+cargo run -p shell -- --headless-ws \
+  --room http://localhost:8080 --room-name main \
+  --app counter --pkg http://localhost:8080/counter --user ann
+
+# 5. Or open the GPUI window (same flags, drop --headless). The window
+#    syncs live over the room WS: actions go out as `action` frames and
+#    every client's commits arrive as `changes` frames; a worker without
+#    WS falls back to HTTP POST automatically.
 cargo run -p shell -- --room http://localhost:8080 --room-name main \
   --app counter --pkg http://localhost:8080/counter --user ann
 ```

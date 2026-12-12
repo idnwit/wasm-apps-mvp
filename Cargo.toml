@@ -28,6 +28,9 @@ worker = "0.9"
 gpui = "0.3"
 gpui_platform = "0.3"
 ureq = "3"
+# ws:// only — TLS-enabled variants opt into a rustls feature in their own
+# manifest so native/mobile targets never pull a TLS stack they can't build.
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 futures-util = "0.3"
