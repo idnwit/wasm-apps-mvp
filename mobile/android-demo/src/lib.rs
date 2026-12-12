@@ -5,8 +5,9 @@
 //! glue. Renders the same `proto::Scene` counter app as `ios-demo` through
 //! [`ui_gpui::SceneView`]; taps mutate local state and re-render.
 //!
-//! Uses the Android backend from upstream draft PR zed-industries/gpui#330
-//! (see Cargo.toml [patch] section).
+//! Uses the Android platform backend vendored from upstream draft PR
+//! zed-industries/gpui#330 (see Cargo.toml and vendor/gpui_platform_android);
+//! stable GPUI comes from the idnwit/gpui `stable-renderer-ext` fork.
 
 #![cfg(target_os = "android")]
 
@@ -46,7 +47,11 @@ fn counter_scene(count: u64) -> Scene {
 #[unsafe(no_mangle)]
 pub fn android_main(app: gpui_platform_android::AndroidApp) {
     gpui_platform_android::run_android_app(app, || {
-        gpui_platform::application().run(|cx| {
+        // Build the Application on the Android platform directly:
+        // `gpui_platform::application()` has no Android dispatch arm on
+        // upstream stable (that wiring lives in the PR, not the fork).
+        let platform = gpui_platform_android::current_platform(false);
+        gpui::Application::with_platform(platform).run(|cx| {
             cx.open_window(WindowOptions::default(), |_window, cx| {
                 let count = Rc::new(RefCell::new(0u64));
                 cx.new(move |cx| {
