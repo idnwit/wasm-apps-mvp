@@ -17,6 +17,7 @@ on:
     branches: [master]
     paths:
       - "crates/apps/room/**"
+      - "web/ui-demo/**"
       - "crates/kits/**"
       - "crates/adapters/host-wasmi/**"
       - "Cargo.toml"

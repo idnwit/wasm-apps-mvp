@@ -147,6 +147,14 @@ docker run --rm -v "$PWD:/repo" -w /repo \
   sh -c 'cd crates/apps/room && worker-build && npx --yes wrangler@4 deploy --var "PACKAGE_BASE:https://idnwit.github.io/wasm-apps-mvp/apps"'
 ```
 
+The deployed worker also serves two same-origin pages: `/` is a landing
+page (worker status, room picker, registry catalog, API cheat sheet) and
+`/demo` is the `web/ui-demo` client — its `api` param defaults to
+`location.origin` there, so `/demo?room=<name>` talks straight to the
+worker's `/rooms/{room}/...` API (HTTP mode; the DO has no WS channel
+yet). The ui-demo file is baked into the worker via `include_str!`, so
+`deploy-room.yml` watches `web/ui-demo/**` too.
+
 ### Package sources (PT-0007)
 
 Packages come from one of two sources, selected per server:

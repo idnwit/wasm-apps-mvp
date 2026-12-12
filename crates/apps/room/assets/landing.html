@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>wasm-apps-mvp — room worker</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 32px;
+    background: #0d1117; color: #e6edf3;
+    font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    max-width: 860px; margin-inline: auto;
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #7ee787; }
+  h2 { font-size: 14px; margin: 28px 0 8px; color: #79c0ff; }
+  .sub { color: #8b949e; margin-bottom: 20px; }
+  .card {
+    background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+    padding: 14px 18px; margin-bottom: 12px;
+  }
+  .meta { color: #8b949e; margin: 3px 0; word-break: break-all; }
+  .meta b { color: #e6edf3; font-weight: 600; }
+  .ok { color: #7ee787; } .bad { color: #ff7b72; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  input[type=text] {
+    background: #0d1117; color: #e6edf3; border: 1px solid #30363d;
+    border-radius: 6px; padding: 7px 12px; font: inherit; min-width: 220px;
+  }
+  button, .btn {
+    background: #21262d; color: #e6edf3; border: 1px solid #30363d;
+    border-radius: 6px; padding: 7px 16px; font: inherit; cursor: pointer;
+    text-decoration: none; display: inline-block;
+  }
+  button:hover, .btn:hover { background: #30363d; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  td, th { text-align: left; padding: 5px 10px; border-bottom: 1px solid #21262d; }
+  th { color: #8b949e; font-weight: 600; }
+  td code { color: #79c0ff; }
+  a { color: #79c0ff; }
+  .app-id { color: #e6edf3; }
+  .app-ver { color: #8b949e; }
+  .hint { color: #8b949e; font-size: 12px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<h1>wasm-apps-mvp — Cloudflare Durable Object room</h1>
+<div class="sub">Content-addressed wasm apps · per-room sync state · wasmi guests on workerd</div>
+
+<div class="card">
+  <div class="meta">Worker: <b id="m-origin"></b></div>
+  <div class="meta">Health: <b id="m-health">checking…</b></div>
+  <div class="meta">Registry: <a id="m-registry" href="#">index.json</a></div>
+</div>
+
+<h2>Open a room</h2>
+<div class="card">
+  <div class="row">
+    <input type="text" id="room" placeholder="room name (e.g. main)" value="main">
+    <button id="open">Open room →</button>
+  </div>
+  <div class="hint">Rooms are created on demand — one Durable Object per name, state persists in DO storage. The demo talks HTTP (no WebSocket channel on the worker yet).</div>
+</div>
+
+<h2>Registry apps</h2>
+<div class="card" id="apps"><span class="meta">loading index.json…</span></div>
+
+<h2>HTTP API</h2>
+<div class="card">
+  <table>
+    <tr><th>Method</th><th>Path</th><th>What it does</th></tr>
+    <tr><td><code>GET</code></td><td><code>/health</code></td><td>liveness</td></tr>
+    <tr><td><code>GET</code></td><td><code>/rooms/{room}/state</code></td><td>managed room domain <code>{rev, trees}</code> — installed-app registry at <code>apps/{id}</code></td></tr>
+    <tr><td><code>POST</code></td><td><code>/rooms/{room}/apps</code></td><td>install: body <code>{"app","pkg"?}</code>, package fetched + sha256-verified</td></tr>
+    <tr><td><code>DELETE</code></td><td><code>/rooms/{room}/apps/{app}</code></td><td>uninstall (drops app state — MVP)</td></tr>
+    <tr><td><code>GET</code></td><td><code>/rooms/{room}/apps/{app}/state</code></td><td>app domain <code>{rev, trees}</code></td></tr>
+    <tr><td><code>POST</code></td><td><code>/rooms/{room}/apps/{app}/action</code></td><td>dispatch action to server.wasm → changes + rev</td></tr>
+    <tr><td><code>GET</code></td><td><code>/rooms/{room}/apps/{app}/frame?user=&amp;now=</code></td><td>scene JSON from ui.wasm</td></tr>
+  </table>
+  <div class="hint">In the demo UI, install apps from the Store panel — it calls the same endpoints.</div>
+</div>
+
+<script>
+"use strict";
+const REGISTRY = "https://idnwit.github.io/wasm-apps-mvp";
+document.getElementById("m-origin").textContent = location.origin;
+document.getElementById("m-registry").href = REGISTRY + "/index.json";
+
+document.getElementById("open").onclick = () => {
+  const room = document.getElementById("room").value.trim() || "main";
+  location.href = `/demo?room=${encodeURIComponent(room)}`;
+};
+document.getElementById("room").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") document.getElementById("open").click();
+});
+
+fetch("/health").then(r => r.text()).then(t => {
+  const el = document.getElementById("m-health");
+  el.textContent = t.trim() === "ok" ? "ok" : t;
+  el.className = t.trim() === "ok" ? "ok" : "bad";
+}).catch(e => {
+  const el = document.getElementById("m-health");
+  el.textContent = "unreachable: " + e.message;
+  el.className = "bad";
+});
+
+fetch(REGISTRY + "/index.json").then(r => {
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
+}).then(idx => {
+  const entries = Array.isArray(idx.entries) ? idx.entries : [];
+  const box = document.getElementById("apps");
+  if (!entries.length) { box.innerHTML = '<span class="meta">registry is empty</span>'; return; }
+  let html = "<table><tr><th>App</th><th>Version</th><th>Package</th></tr>";
+  for (const e of entries) {
+    html += `<tr><td class="app-id">${esc(e.id)}</td>` +
+            `<td class="app-ver">${esc(e.version || "")}</td>` +
+            `<td><a href="${esc(e.pkg_base)}/manifest.json">${esc(e.pkg_base)}</a></td></tr>`;
+  }
+  box.innerHTML = html + "</table>" +
+    '<div class="hint">Install from the demo’s Store panel, or POST /rooms/{room}/apps {"app":"…"}.</div>';
+}).catch(e => {
+  document.getElementById("apps").innerHTML =
+    `<span class="meta bad">registry unreachable: ${esc(e.message)}</span>`;
+});
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+</script>
+</body>
+</html>

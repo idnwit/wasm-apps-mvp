@@ -93,7 +93,9 @@
 "use strict";
 
 const q = new URLSearchParams(location.search);
-const api      = (q.get("api")  || "http://localhost:8080").replace(/\/+$/, "");
+// Served by the room worker itself at /demo → same-origin API. Any other
+// static host keeps the historical local web-demo default.
+const api      = (q.get("api")  || (location.pathname.replace(/\/+$/, "") === "/demo" ? location.origin : "http://localhost:8080")).replace(/\/+$/, "");
 const pkgParam = q.get("pkg");                          // explicit pkg override (HTTP fallback)
 const room     = q.get("room") || "main";
 const appParam = q.get("app")  || "counter";

@@ -44,6 +44,13 @@ const STATE_KEY: &str = "room";
 /// `web-demo --static-only` host.
 const DEFAULT_PACKAGE_BASE: &str = "https://idnwit.github.io/wasm-apps-mvp/apps";
 
+/// Landing page at `/`: worker status, room picker, registry catalog,
+/// API cheat sheet. Served same-origin so relative links just work.
+const LANDING_HTML: &str = include_str!("../assets/landing.html");
+/// Interactive demo client at `/demo`: the same `web/ui-demo/index.html`
+/// served by web-demo locally — single source, baked in at build time.
+const DEMO_HTML: &str = include_str!("../../../../web/ui-demo/index.html");
+
 /// Demo-permissive CORS for local development: the ui-demo page runs on a
 /// different origin (e.g. a python http.server) and must reach the room
 /// API. `*` origin, GET/POST/OPTIONS and `content-type` cover the whole
@@ -73,6 +80,16 @@ async fn route(req: Request, env: Env) -> Result<Response> {
     if segs.first() == Some(&"health") {
         return Response::ok("ok");
     }
+    // Static pages, no DO hop: `/` landing, `/demo` the ui-demo client.
+    // Same-origin serving lets the demo default its api base to
+    // location.origin and hit this worker's /rooms/{room}/... routes.
+    if req.method() == Method::Get {
+        match url.path() {
+            "/" => return html_response(LANDING_HTML),
+            "/demo" | "/demo/" => return html_response(DEMO_HTML),
+            _ => {}
+        }
+    }
     // /rooms/{room}/... → forward to the DO with the prefix stripped.
     // Covers /apps/{app}/..., /apps (install) and /state (managed room
     // domain, PT-0008); anything deeper under those prefixes 404s in the DO.
@@ -82,6 +99,13 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         return forward(stub, req, segs[1]).await;
     }
     Response::error("not found", 404)
+}
+
+/// `text/html; charset=utf-8` response for the static pages above.
+fn html_response(html: &str) -> Result<Response> {
+    let headers = Headers::new();
+    headers.set("content-type", "text/html; charset=utf-8")?;
+    Ok(Response::from_bytes(html.as_bytes().to_vec())?.with_headers(headers))
 }
 
 /// Rebuilds `req` with the `/rooms/{room}` prefix stripped and posts it to
