@@ -1,0 +1,9 @@
+{
+  "id": "counter",
+  "abi": "wasm-app-server/1",
+  "version": 1,
+  "files": {
+    "server.wasm": "e27d91b79c99a847e5e88a54d1146574b8185ee3a5056fa6eda695628dc3f486",
+    "ui/ui.wasm": "a09d3f9e791dee5337439e721a0ec75600135bf31c9f34ea53362cf4dd72614d"
+  }
+}

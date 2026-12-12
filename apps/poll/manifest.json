@@ -1,0 +1,9 @@
+{
+  "id": "poll",
+  "abi": "wasm-app-server/1",
+  "version": 1,
+  "files": {
+    "server.wasm": "dbda25c71a28746037efb1d73feedbbc6cbca8eafa0e9b1c7affe8a76fed273d",
+    "ui/ui.wasm": "1a1aa62762d73c2f4443a97fb77b525f41666887410c798c0014cea9e53e4a42"
+  }
+}

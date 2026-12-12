@@ -1,0 +1,14 @@
+{
+  "entries": [
+    {
+      "id": "counter",
+      "version": 1,
+      "pkg_base": "https://idnwit.github.io/wasm-apps-mvp/apps/counter"
+    },
+    {
+      "id": "poll",
+      "version": 1,
+      "pkg_base": "https://idnwit.github.io/wasm-apps-mvp/apps/poll"
+    }
+  ]
+}
