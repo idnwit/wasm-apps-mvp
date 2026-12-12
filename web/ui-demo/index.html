@@ -161,6 +161,7 @@ let backoff = 1000;
 // Store (PT-0007): entries of the static registry index.json.
 let registryEntries = [];
 let registryError = null;
+let registryReady = Promise.resolve();  // in-flight/finished loadRegistry()
 
 // UI guests cached per app id: {pkg, guest} — the instantiated ui.wasm
 // module plus the pkg URL it was loaded from (a changed pkg refetches).
@@ -294,8 +295,10 @@ function syncInstalled() {
 
 // Pick what to render once the room domain is known: keep the current
 // selection while it stays installed, prefer ?app=, else the first
-// installed app. HTTP fallback with an empty registry still selects
-// ?app= — the pre-store single-app demo path (pkg via ?pkg= or {api}/{id}).
+// installed app. An app that is NOT installed is never auto-selected —
+// its guest domain does not exist server-side (frame would 404), so the
+// room shows the store prompt instead. The only exception is an explicit
+// ?pkg= override, the pre-store single-app demo path.
 function afterRoomSync() {
   const inst = installedList();
   // Warm every installed app's mirror (fetch only when cold) so switching
@@ -309,7 +312,7 @@ function afterRoomSync() {
   let want = null;
   if (ids.has(appParam)) want = appParam;
   else if (inst.length) want = inst[0].id;
-  else if (mode === "http") want = appParam;
+  else if (mode === "http" && pkgParam) want = appParam;
   if (want) { selectApp(want); return; }
   currentApp = null; guest = null; prevRoot = null; rootEl = null;
   sceneEl.textContent = "";
@@ -394,6 +397,12 @@ function pkgFor(id) {
   const a = apps.find(x => x.id === id);
   if (a && a.pkg) return String(a.pkg).replace(/\/+$/, "");
   if (pkgParam && id === appParam) return pkgParam.replace(/\/+$/, "");
+  // Registry hint: the DO worker serves no `/{id}` package host, so the
+  // static index's pkg_base is the fallback that resolves there.
+  const reg = registryEntries.find(x => x && x.id === id);
+  if (reg && typeof reg.pkg_base === "string" && reg.pkg_base) {
+    return reg.pkg_base.replace(/\/+$/, "");
+  }
   return `${api}/${id}`;
 }
 
@@ -469,6 +478,9 @@ async function selectApp(id) {
   renderApps();
   paintStats();
   try {
+    // pkgFor consults the registry catalog — wait for the first load so
+    // a fast room sync can't resolve a stale (empty) entry list.
+    await registryReady;
     const pkgBase = pkgFor(id);
     log("app", `select ${id} — pkg ${pkgBase}`);
     // State mirror is per-domain (ensureDomain fetches only when cold);
@@ -1102,7 +1114,7 @@ sceneObserver.observe(sceneEl, { childList: true, subtree: true, characterData: 
 
 // ================= boot =================
 paintStats();
-loadRegistry();
+registryReady = loadRegistry();
 connectWs();
 </script>
 </body>
