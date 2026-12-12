@@ -27,18 +27,18 @@ jobs:
       - name: Install Android SDK packages
         run: |
           yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865"
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
       - name: Build android_demo .so (arm64-v8a + x86_64)
         env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865
         run: |
           cd mobile/android-demo
           cargo ndk -t arm64-v8a -t x86_64 -o dist build --release
       - name: Package APK
         env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865
         run: ./scripts/package-android-apk.sh mobile/android-demo/dist dist/android-demo.apk
       - uses: actions/upload-artifact@v4
         with:
