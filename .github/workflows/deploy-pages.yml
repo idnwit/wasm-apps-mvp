@@ -1,0 +1,58 @@
+name: deploy-pages
+
+# PT-0007 static package registry: pack the demo wasm apps, generate the
+# index.json catalog and publish the site to the gh-pages branch. GitHub
+# Pages serves the branch root, so the site layout is:
+#
+#   index.json          # catalog: {entries: [{id, version, pkg_base}]}
+#   apps/<pkg>/...      # manifest.json + server.wasm + ui/ui.wasm
+#
+# `pkg_base` points at https://idnwit.github.io/wasm-apps-mvp/apps — the
+# repo name is hardcoded because this workflow only runs in this repo;
+# override PACK_BASE_URL if the repo or Pages domain ever changes.
+# Pages must be configured once (Settings -> Pages -> Deploy from a branch
+# -> gh-pages / root) for the push to become a live site.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "crates/guests/**"
+      - "crates/kits/**"
+      - "crates/adapters/host-wasmtime/**"
+      - "crates/apps/pack/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/deploy-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  pages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Pack demo apps
+        run: |
+          cargo run -p pack -- --app counter --out dist
+          cargo run -p pack -- --app poll --out dist
+      - name: Generate index.json catalog
+        env:
+          PACK_BASE_URL: https://idnwit.github.io/wasm-apps-mvp/apps
+        run: cargo run -p pack -- --index --packages-dir dist --catalog-out index.json
+      - name: Stage site (index.json at root, packages under apps/)
+        run: |
+          mkdir -p site/apps
+          cp index.json site/index.json
+          cp -a dist/. site/apps/
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./site
+          publish_branch: gh-pages

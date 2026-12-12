@@ -17,7 +17,7 @@ protocol yet.
 | `mobile/` | `ios-demo`, `android-demo` — standalone GPUI iOS/Android proofs |
 | `web/cloudflare-durableobject/` | local CF-path demo: `demo.sh` + [README](web/cloudflare-durableobject/README.md) |
 | `scripts/` | `e2e-room.sh`, `package-ios-app.sh`, `package-android-apk.sh`, `android-evidence.sh` |
-| `.github/workflows/` | `ci.yml` (Linux), `ios.yml` (sim build+run+screenshot), `android.yml` (APK+emulator render) |
+| `.github/workflows/` | `ci.yml` (Linux), `ios.yml` (sim build+run+screenshot), `android.yml` (APK+emulator render), `deploy-pages.yml` (pack → `index.json` → gh-pages registry) |
 
 `brickie.toml` enforces the onion architecture (kits → adapters →
 guests → apps → bins); `brickie check` reports 0 errors.
