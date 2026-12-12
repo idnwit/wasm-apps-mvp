@@ -7,18 +7,28 @@ edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
 publish = false
-description = "Minimal GPUI-on-iOS proof: renders the proto::Scene counter app through ui-gpui."
+description = "GPUI-on-iOS dynamic-load client: fetches the app catalog, package and room state over HTTP, runs ui.wasm on wasmi and posts actions back."
 
 [[bin]]
 name = "ios-demo"
 path = "src/main.rs"
 
 # Unlike android-demo, the iOS backend ships in crates.io gpui, so no
-# [patch] section is needed. Standalone workspace because this is a platform
-# proof, not a workspace brick (same treatment as mobile/android-demo).
+# [patch] section is needed. `gpui_platform::application()` dispatches to
+# the Apple backend on its own. Standalone workspace because this is a
+# platform proof, not a workspace brick (same treatment as
+# mobile/android-demo). All deps are iOS-gated: the host stub `main`
+# compiles without pulling GPUI's platform crates (whose build scripts
+# need Xcode).
 [target.'cfg(target_os = "ios")'.dependencies]
 gpui = "0.3"
 gpui_platform = "0.3"
 ui-gpui = { path = "../../crates/adapters/ui-gpui" }
 proto = { path = "../../crates/kits/proto" }
+app-client = { path = "../../crates/kits/app-client" }
+host-wasmi = { path = "../../crates/adapters/host-wasmi" }
 serde_json = "1"
+sha2 = "0.10"
+# HTTP only (the room API is plain http:// on the simulator's localhost):
+# default features pull rustls/aws-lc-rs which iOS does not need here.
+ureq = { version = "3", default-features = false, features = ["json"] }

@@ -6,7 +6,16 @@ on:
     paths:
       - "mobile/ios-demo/**"
       - "crates/adapters/ui-gpui/**"
+      - "crates/adapters/host-wasmi/**"
+      - "crates/adapters/host-wasmtime/**"
+      - "crates/kits/app-client/**"
+      - "crates/kits/app-host/**"
+      - "crates/kits/app-abi/**"
       - "crates/kits/proto/**"
+      - "crates/kits/room-core/**"
+      - "crates/apps/pack/**"
+      - "crates/apps/web-demo/**"
+      - "crates/guests/**"
       - "scripts/package-ios-app.sh"
       - ".github/workflows/ios.yml"
   workflow_dispatch:
@@ -18,7 +27,20 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
-          targets: aarch64-apple-ios-sim
+          targets: aarch64-apple-ios-sim, wasm32-unknown-unknown
+      - name: Pack demo apps
+        run: |
+          cargo run -p pack -- --app counter --out dist
+          cargo run -p pack -- --app poll --out dist
+      - name: Start room server (web-demo)
+        run: |
+          (cargo run -p web-demo -- --packages-dir dist --addr 127.0.0.1:8099 > /tmp/web-demo.log 2>&1 &)
+          ok=""
+          for i in $(seq 1 90); do
+            if curl -s -o /dev/null http://127.0.0.1:8099/health; then ok=1; break; fi
+            sleep 2
+          done
+          [ -n "$ok" ] || { echo "web-demo did not start"; tail -80 /tmp/web-demo.log; exit 1; }
       - name: Build ios-demo for simulator
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "15.0"
@@ -36,8 +58,17 @@ jobs:
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b
           xcrun simctl install "$UDID" target/ios-app/IOSDemo.app
-          xcrun simctl launch "$UDID" com.idnwit.wasm-apps-mvp.ios-demo
-          sleep 8
+          # SIMCTL_CHILD_* env vars are forwarded to the app process by
+          # simctl launch; the demo reads APP_API/APP_ROOM/APP_USER/APP_APP.
+          SIMCTL_CHILD_APP_API=http://localhost:8099 \
+            SIMCTL_CHILD_APP_ROOM=main \
+            SIMCTL_CHILD_APP_USER=ann \
+            SIMCTL_CHILD_APP_APP=counter \
+            xcrun simctl launch "$UDID" com.idnwit.wasm-apps-mvp.ios-demo
+          # The app fetches the catalog, downloads ui.wasm, verifies
+          # sha256, instantiates wasmi and frames the scene — give it
+          # longer than the old static-scene proof needed.
+          sleep 20
           xcrun simctl io "$UDID" screenshot ios-demo.png
           ls -l ios-demo.png
       - name: Verify app is still running

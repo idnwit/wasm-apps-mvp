@@ -6,7 +6,16 @@ on:
     paths:
       - "mobile/**"
       - "crates/adapters/ui-gpui/**"
+      - "crates/adapters/host-wasmi/**"
+      - "crates/adapters/host-wasmtime/**"
+      - "crates/kits/app-client/**"
+      - "crates/kits/app-host/**"
+      - "crates/kits/app-abi/**"
       - "crates/kits/proto/**"
+      - "crates/kits/room-core/**"
+      - "crates/apps/pack/**"
+      - "crates/apps/web-demo/**"
+      - "crates/guests/**"
       - "scripts/package-android-apk.sh"
       - "scripts/android-evidence.sh"
       - ".github/workflows/android.yml"
@@ -56,10 +65,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: wasm32-unknown-unknown
       - uses: actions/download-artifact@v4
         with:
           name: android-demo-apk
           path: apk
+      # The demo fetches its app catalog/packages/state over HTTP from a
+      # live room server. It runs on this runner's loopback; the emulator
+      # reaches it through the 10.0.2.2 host alias (android-demo's
+      # APP_API default is already http://10.0.2.2:8099).
+      - name: Pack demo apps
+        run: |
+          cargo run -p pack -- --app counter --out dist
+          cargo run -p pack -- --app poll --out dist
+      - name: Start room server (web-demo)
+        run: |
+          (cargo run -p web-demo -- --packages-dir dist --addr 127.0.0.1:8099 > /tmp/web-demo.log 2>&1 &)
+          ok=""
+          for i in $(seq 1 90); do
+            if curl -s -o /dev/null http://127.0.0.1:8099/health; then ok=1; break; fi
+            sleep 2
+          done
+          [ -n "$ok" ] || { echo "web-demo did not start"; tail -80 /tmp/web-demo.log; exit 1; }
       - name: Boot emulator, install, launch, screenshot
         uses: reactivecircus/android-emulator-runner@v2
         env:
