@@ -17,7 +17,6 @@
   .meta { color: #8b949e; margin: 2px 0; word-break: break-all; }
   .meta b { color: #e6edf3; font-weight: 600; }
   .ok { color: #7ee787; } .bad { color: #ff7b72; }
-  #apps { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
   .app-btn {
     background: #21262d; color: #e6edf3; border: 1px solid #30363d;
     border-radius: 6px; padding: 4px 14px; font: inherit; cursor: pointer;
@@ -25,9 +24,37 @@
   .app-btn:hover { background: #30363d; }
   .app-btn.active { border-color: #7ee787; color: #7ee787; }
   .app-btn:disabled { opacity: .5; cursor: default; }
-  .app-uninstall { padding: 4px 9px; font-size: 12px; line-height: 1; }
-  #apps a { color: #79c0ff; font-size: 12px; text-decoration: none; }
-  #apps a:hover { text-decoration: underline; }
+  /* Every installed app renders live at once, each in its own window. */
+  #windows {
+    display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start;
+    margin-bottom: 4px;
+  }
+  .win {
+    background: #161b22; border: 1px solid #30363d; border-radius: 10px;
+    overflow: hidden; min-width: 300px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.35);
+  }
+  .win-head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 7px 10px; background: #21262d;
+    border-bottom: 1px solid #30363d; user-select: none;
+  }
+  .win-dots { display: flex; gap: 5px; }
+  .win-dots i { width: 9px; height: 9px; border-radius: 50%; display: block; }
+  .win-dots i:nth-child(1) { background: #ff5f57; }
+  .win-dots i:nth-child(2) { background: #febc2e; }
+  .win-dots i:nth-child(3) { background: #28c840; }
+  .win-title { color: #e6edf3; font-weight: 600; }
+  .win-rev { color: #8b949e; font-size: 12px; margin-left: auto; }
+  .win-pkg { color: #79c0ff; font-size: 12px; text-decoration: none; }
+  .win-pkg:hover { text-decoration: underline; }
+  .win-close {
+    border: 0; background: transparent; color: #8b949e;
+    padding: 0 3px; font-size: 15px; line-height: 1; cursor: pointer;
+  }
+  .win-close:hover { color: #ff7b72; background: transparent; }
+  .win-scene { padding: 16px; min-height: 90px; }
+  .win-err { color: #ff7b72; font-size: 12px; }
   #store {
     margin-bottom: 12px; padding: 10px 14px;
     background: #161b22; border: 1px solid #30363d; border-radius: 8px;
@@ -38,11 +65,7 @@
   .store-id { color: #e6edf3; min-width: 72px; }
   .store-ver, .store-pkg { color: #8b949e; font-size: 12px; }
   .store-pkg { word-break: break-all; }
-  #scene {
-    margin-top: 4px; padding: 20px;
-    background: #161b22; border: 1px solid #30363d; border-radius: 8px;
-    min-height: 120px;
-  }
+  #windows-empty { color: #8b949e; padding: 24px 4px; }
   .col { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
   .row { display: flex; flex-direction: row; gap: 10px; align-items: center; }
   .scene-text { font-size: 18px; }
@@ -82,9 +105,8 @@
   <div class="meta" id="m-artifact"></div>
   <div class="meta" id="m-hash"></div>
 </header>
-<div id="apps"></div>
+<div id="windows"><div id="windows-empty" class="meta">loading…</div></div>
 <div id="store"></div>
-<div id="scene"><span class="meta">loading…</span></div>
 <div id="stats"></div>
 <div id="err"></div>
 <div id="log"></div>
@@ -108,11 +130,11 @@ const user     = q.get("user") || "ann";
 const REGISTRY_DEFAULT = "https://idnwit.github.io/wasm-apps-mvp";
 const registryBase = (q.get("registry") || REGISTRY_DEFAULT).replace(/\/+$/, "");
 
-const sceneEl = document.getElementById("scene");
+const windowsEl = document.getElementById("windows");
+const emptyEl   = document.getElementById("windows-empty");
 const errEl   = document.getElementById("err");
 const logEl   = document.getElementById("log");
 const statsEl = document.getElementById("stats");
-const appsEl  = document.getElementById("apps");
 const storeEl = document.getElementById("store");
 
 function log(step, msg) {
@@ -128,7 +150,7 @@ function fail(msg) { errEl.textContent += msg + "\n"; }
 
 // ---- provenance header (static parts) ----
 document.getElementById("m-api").innerHTML = `API: <b>${api}</b>`;
-document.getElementById("m-room").innerHTML = `Room: <b>${room}</b>  App: <b id="m-app">${appParam}</b>  User: <b>${user}</b>`;
+document.getElementById("m-room").innerHTML = `Room: <b>${room}</b>  Apps: <b id="m-appcount">—</b>  User: <b>${user}</b>`;
 
 // ================= transport + sync state =================
 // mode: "connecting" -> "websocket" (hello received) or "http" (fallback).
@@ -154,8 +176,11 @@ let clientId = null;            // server-issued session id from hello (PT-0009)
 let members = new Map();        // presence roster: client_id -> name|null
 let apps = [];                  // hello catalog [{id,pkg}] — packages the host can serve
 const domains = new Map();      // domain -> {rev, trees, ready, syncing, again, pending[]}
-let currentApp = null;
-let appSeq = 0;                 // selectApp race token
+// Every installed app gets a live "window": appId -> {id, pkg, guest,
+// win, head, meta, sceneEl, rootEl, prevRoot, seq}. Windows reconcile
+// with the room's installed set — installing adds one, uninstalling
+// removes one, nothing is ever replaced.
+const views = new Map();
 let backoff = 1000;
 
 // Store (PT-0007): entries of the static registry index.json.
@@ -166,7 +191,6 @@ let registryReady = Promise.resolve();  // in-flight/finished loadRegistry()
 // UI guests cached per app id: {pkg, guest} — the instantiated ui.wasm
 // module plus the pkg URL it was loaded from (a changed pkg refetches).
 const guestCache = new Map();
-let guest = null; // active app's {exports, inPtr, outPtr}
 
 const stats = {
   changes: 0,                   // change ops applied (cumulative)
@@ -185,14 +209,12 @@ function getMirror(domain) {
   return m;
 }
 function roomMirror() { return domains.get(ROOM_DOMAIN); }
-function roomReady() { const m = roomMirror(); return !!(m && m.ready); }
-function currentMirror() { return currentApp ? domains.get(currentApp) : null; }
-function currentTrees() { const m = currentMirror(); return m ? m.trees : {}; }
-function currentRev() { const m = currentMirror(); return m ? m.rev : 0; }
+function domainTrees(id) { const m = domains.get(id); return m ? m.trees : {}; }
+function domainRev(id) { const m = domains.get(id); return m && m.rev >= 0 ? m.rev : 0; }
 
 // Installed apps = the `apps/{id}` paths of the managed room domain; the
 // value is the package base URL recorded at install (PT-0008). Sorted by
-// id so the chip order is deterministic.
+// id so the window order is deterministic.
 function installedList() {
   const m = roomMirror();
   const out = [];
@@ -254,7 +276,8 @@ async function syncDomain(domain) {
       }
       try {
         if (domain === ROOM_DOMAIN) syncInstalled();
-        if (domain === currentApp) rerender(`sync ${domain} rev=${m.rev}`);
+        const v = views.get(domain);
+        if (v) rerender(v, `sync ${domain} rev=${m.rev}`);
       } catch (e) { fail(`sync ${domain}: ${e.message || e}`); }
     } while (m.again);
   })();
@@ -279,9 +302,10 @@ function resyncDomain(domain) {
 }
 
 // Reconcile client-side state with the installed set after any
-// room-domain change: drop mirrors and guests of uninstalled apps (their
-// guest domain is destroyed server-side), then re-render chips, store
-// and repair the selection.
+// room-domain change: drop mirrors, cached guests and windows of
+// uninstalled apps (their guest domain is destroyed server-side), then
+// open a window for every installed app — installing adds a window,
+// uninstalling closes it, nothing replaces anything.
 function syncInstalled() {
   const ids = new Set(installedList().map(a => a.id));
   for (const d of [...domains.keys()]) {
@@ -290,33 +314,98 @@ function syncInstalled() {
       guestCache.delete(d);
     }
   }
-  afterRoomSync();
+  for (const id of [...views.keys()]) if (!ids.has(id)) removeView(id);
+  reconcileViews();
 }
 
-// Pick what to render once the room domain is known: keep the current
-// selection while it stays installed, prefer ?app=, else the first
-// installed app. An app that is NOT installed is never auto-selected —
-// its guest domain does not exist server-side (frame would 404), so the
-// room shows the store prompt instead. The only exception is an explicit
-// ?pkg= override, the pre-store single-app demo path.
-function afterRoomSync() {
+// One window per installed app, always. Windows appear in installed-set
+// order; an app already open keeps its window, guest and mirror — only
+// new ids pay the package fetch. An app that is not installed is never
+// opened: its guest domain does not exist server-side (frame would 404).
+function reconcileViews() {
   const inst = installedList();
-  // Warm every installed app's mirror (fetch only when cold) so switching
-  // apps never waits on a state fetch (PT-0008).
-  for (const a of inst) ensureDomain(a.id).catch(() => {});
-  const ids = new Set(inst.map(a => a.id));
-  // Chips and store rows reflect the installed set on every path —
-  // including the selectApp branch below, which doesn't render the store.
-  renderApps(); renderStore(); paintStats();
-  if (currentApp && ids.has(currentApp)) return;
-  let want = null;
-  if (ids.has(appParam)) want = appParam;
-  else if (inst.length) want = inst[0].id;
-  else if (mode === "http" && pkgParam) want = appParam;
-  if (want) { selectApp(want); return; }
-  currentApp = null; guest = null; prevRoot = null; rootEl = null;
-  sceneEl.textContent = "";
-  sceneEl.appendChild(el("span", "meta", "no apps installed — install one in the store"));
+  for (const a of inst) {
+    ensureDomain(a.id).catch(() => {}); // warm cold mirrors (PT-0008)
+    openView(a.id);
+  }
+  renderStore(); paintStats();
+  emptyEl.style.display = inst.length ? "none" : "";
+  if (!inst.length) emptyEl.textContent = "no apps installed — install one in the store";
+}
+
+// A window's DOM exists the moment it's opened so the user sees it appear;
+// its guest + state load asynchronously inside.
+function openView(id) {
+  const existing = views.get(id);
+  if (existing) {
+    // The recorded pkg URL changed (reinstall with another package):
+    // rebuild the window against the new artifact.
+    const pkg = pkgFor(id);
+    if (existing.pkg && existing.pkg !== pkg) {
+      removeView(id);
+      guestCache.delete(id);
+    } else {
+      return;
+    }
+  }
+  const v = makeWindow(id);
+  views.set(id, v);
+  (async () => {
+    try {
+      // pkgFor consults the registry catalog — wait for the first load so
+      // a fast room sync can't resolve a stale (empty) entry list.
+      await registryReady;
+      v.pkg = pkgFor(id);
+      v.pkgLink.href = `${v.pkg}/manifest.json`;
+      log("app", `open ${id} — pkg ${v.pkg}`);
+      const [g] = await Promise.all([ensureGuest(id, v.pkg), ensureDomain(id)]);
+      if (views.get(id) !== v) return; // closed while loading
+      v.guest = g;
+      rerender(v, "init");
+      log("done", `${id} ready — ${Object.keys(domainTrees(id)).length} tree paths`);
+    } catch (e) {
+      if (views.get(id) !== v) return;
+      setViewError(v, `open failed: ${e.message || e}`);
+    }
+  })();
+}
+
+function removeView(id) {
+  const v = views.get(id);
+  if (!v) return;
+  v.seq++;                     // invalidate any in-flight open/rerender
+  v.win.remove();
+  views.delete(id);
+}
+
+function setViewError(v, msg) {
+  fail(`${v.id}: ${msg}`);
+  v.sceneEl.textContent = "";
+  v.sceneEl.appendChild(el("span", "win-err", msg));
+}
+
+// Window chrome: traffic-light dots + app name + rev badge + pkg link +
+// × (uninstall). The title bar names the app — the "window" look.
+function makeWindow(id) {
+  const win = el("div", "win");
+  win.dataset.app = id;
+  const head = el("div", "win-head");
+  const dots = el("span", "win-dots");
+  dots.append(document.createElement("i"), document.createElement("i"), document.createElement("i"));
+  const title = el("span", "win-title", id);
+  const rev = el("span", "win-rev", "—");
+  const pkgLink = el("a", "win-pkg", "pkg");
+  pkgLink.target = "_blank";
+  pkgLink.rel = "noopener";
+  const x = el("button", "win-close", "×");
+  x.title = `uninstall ${id}`;
+  x.onclick = () => uninstallApp(id);
+  head.append(dots, title, rev, pkgLink, x);
+  const body = el("div", "win-scene");
+  body.appendChild(el("span", "meta", "loading…"));
+  win.append(head, body);
+  windowsEl.appendChild(win);
+  return { id, pkg: null, guest: null, win, head, rev, pkgLink, sceneEl: body, rootEl: null, prevRoot: null, seq: 0 };
 }
 
 function paintStats() {
@@ -325,12 +414,11 @@ function paintStats() {
   document.getElementById("m-mode").innerHTML =
     `Mode: <b class="${mode === "websocket" ? "ok" : mode === "http" ? "bad" : ""}">${mode}</b>` +
     `  ws: <b>${wsState}</b>`;
-  const appEl = document.getElementById("m-app");
-  if (appEl && currentApp) appEl.textContent = currentApp;
+  document.getElementById("m-appcount").textContent = `${views.size} open`;
   const obs = L.obs == null ? "—" : `${L.obs}${L.obsAttr ? ` (${L.obsAttr} attr)` : ""}`;
   statsEl.textContent =
-    `app: ${currentApp || "—"}   rev: ${currentRev()}   room rev: ${rm && rm.ready ? rm.rev : "—"}   changes applied: ${stats.changes}\n` +
-    `last update — scene nodes: ${L.total} total / ${L.changed} changed` +
+    `apps: ${views.size}   room rev: ${rm && rm.ready ? rm.rev : "—"}   changes applied: ${stats.changes}\n` +
+    `last update${L.app ? ` — ${L.app}` : ""} — scene nodes: ${L.total} total / ${L.changed} changed` +
     `   | diff mutations: ${L.diff}   | observer mutations: ${obs}\n` +
     `totals — diff mutations: ${stats.totals.diff}   | observer mutations: ${obsTotal}`;
   document.getElementById("m-session").textContent = `Session: ${clientId || "—"}`;
@@ -377,12 +465,12 @@ function instantiate(bytes) {
   });
 }
 
-function callFrame(req) {
+function callFrame(g, req) {
   const input = new TextEncoder().encode(JSON.stringify(req));
   // Fresh view each call: frame() may grow memory and detach the buffer.
-  new Uint8Array(guest.ex.memory.buffer).set(input, guest.inPtr);
-  const outLen = guest.ex.frame(input.length);
-  const out = new Uint8Array(guest.ex.memory.buffer, guest.outPtr, outLen);
+  new Uint8Array(g.ex.memory.buffer).set(input, g.inPtr);
+  const outLen = g.ex.frame(input.length);
+  const out = new Uint8Array(g.ex.memory.buffer, g.outPtr, outLen);
   return JSON.parse(new TextDecoder().decode(out));
 }
 
@@ -435,11 +523,10 @@ async function loadPkg(base) {
   return instantiate(wasmBytes);
 }
 
-// The app's UI guest, cached by id+pkg: reselecting an app reuses the
+// The app's UI guest, cached by id+pkg: reopening an app reuses the
 // instantiated module instead of refetching and re-verifying ui.wasm.
-// Returns the guest handle — the caller assigns the global `guest` only
-// after winning the selectApp race, so a slow fetch for a superseded app
-// can never clobber the active one.
+// Returns the guest handle — the caller assigns it to the view only if
+// that view is still open, so a slow fetch can't fill a closed window.
 async function ensureGuest(id, pkgBase) {
   const hit = guestCache.get(id);
   if (hit && hit.pkg === pkgBase) return hit.guest;
@@ -459,8 +546,8 @@ function buildReq(action) {
   };
 }
 
-async function postAction(action) {
-  const r = await fetch(`${api}/rooms/${room}/apps/${encodeURIComponent(currentApp)}/action`, {
+async function postAction(id, action) {
+  const r = await fetch(`${api}/rooms/${room}/apps/${encodeURIComponent(id)}/action`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(buildReq(action)),
@@ -468,75 +555,6 @@ async function postAction(action) {
   const v = await r.json();
   if (!r.ok) throw new Error(`action ${r.status}: ${JSON.stringify(v)}`);
   return v; // {status:"ok"|"err", changes?, error?, rev}
-}
-
-// ================= app selection =================
-async function selectApp(id) {
-  const seq = ++appSeq;
-  currentApp = id;
-  prevRoot = null; rootEl = null;   // force full rebuild for the new app
-  renderApps();
-  paintStats();
-  try {
-    // pkgFor consults the registry catalog — wait for the first load so
-    // a fast room sync can't resolve a stale (empty) entry list.
-    await registryReady;
-    const pkgBase = pkgFor(id);
-    log("app", `select ${id} — pkg ${pkgBase}`);
-    // State mirror is per-domain (ensureDomain fetches only when cold);
-    // the UI guest is cached per app+pkg. Switching apps touches neither.
-    const [g] = await Promise.all([ensureGuest(id, pkgBase), ensureDomain(id)]);
-    if (seq !== appSeq) return; // superseded by a newer selection
-    guest = g;
-    rerender(`state rev=${currentRev()}`);
-    log("done", `${id} ready — ${mode} mode, ${Object.keys(currentTrees()).length} tree paths`);
-  } catch (e) {
-    if (seq !== appSeq) return;
-    fail(`select ${id} failed: ${e.message || e}`);
-    sceneEl.innerHTML = '<span class="bad">load failed — see error below</span>';
-    prevRoot = null; rootEl = null;
-  }
-}
-
-function renderApps() {
-  appsEl.textContent = "";
-  const inst = installedList();
-  const ids = new Set(inst.map(a => a.id));
-  const chips = inst.slice();
-  // HTTP fallback may view an app the room registry doesn't list — give
-  // it a chip anyway so the selection stays visible (no uninstall ×).
-  if (currentApp && !ids.has(currentApp)) chips.push({ id: currentApp, pkg: null });
-  chips.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  if (!chips.length) {
-    const msg = mode === "connecting" ? "connecting…"
-      : mode === "websocket" && !roomReady() ? "syncing room state…"
-      : "no apps installed — install one in the store";
-    appsEl.appendChild(el("span", "meta", msg));
-    return;
-  }
-  for (const { id, pkg } of chips) {
-    const wrap = document.createElement("span");
-    const b = el("button", "app-btn" + (id === currentApp ? " active" : ""));
-    b.textContent = id;
-    b.onclick = () => selectApp(id);
-    wrap.appendChild(b);
-    if (ids.has(id)) {
-      const x = el("button", "app-btn app-uninstall", "×");
-      x.title = `uninstall ${id}`;
-      x.onclick = () => uninstallApp(id);
-      wrap.appendChild(x);
-    }
-    const pkgUrl = String(pkg || pkgFor(id) || "").replace(/\/+$/, "");
-    if (/^https?:/i.test(pkgUrl)) {
-      const link = document.createElement("a");
-      link.href = pkgUrl;
-      link.textContent = "pkg";
-      link.target = "_blank";
-      link.rel = "noopener";
-      wrap.appendChild(link);
-    }
-    appsEl.appendChild(wrap);
-  }
 }
 
 // ================= store (PT-0007 static registry) =================
@@ -726,9 +744,8 @@ function onHello(m) {
   const rm = roomMirror();
   if (rm && rm.ready && typeof m.room_rev === "number" && m.room_rev === rm.rev) {
     syncInstalled();
-    afterRoomSync();
   } else {
-    syncDomain(ROOM_DOMAIN).then(afterRoomSync);
+    syncDomain(ROOM_DOMAIN).then(reconcileViews);
   }
   // Reconnect: frames broadcast while the socket was down are lost, so
   // every mirror we already hold is refetched (per-domain resync). On the
@@ -804,7 +821,8 @@ function applyFrame(domain, f) {
   if (rev != null) m.rev = rev;
   stats.changes += n;
   if (domain === ROOM_DOMAIN) syncInstalled();
-  if (domain === currentApp) rerender(`changes ${domain} rev=${m.rev} (${n} ops)`);
+  const v = views.get(domain);
+  if (v) rerender(v, `changes ${domain} rev=${m.rev} (${n} ops)`);
   return n;
 }
 
@@ -831,52 +849,45 @@ function startHttp(reason) {
   mode = "http";
   wsState = "—";
   log("mode", `websocket unavailable (${reason}) — HTTP fallback: POST action + GET state per update`);
-  syncDomain(ROOM_DOMAIN).then(afterRoomSync);
-  renderApps();
+  syncDomain(ROOM_DOMAIN).then(reconcileViews);
   paintStats();
 }
 
 // ================= actions =================
-async function sendAction(action) {
-  if (!currentApp) { fail("no app selected"); return; }
-  log("action", JSON.stringify(action));
+async function sendAction(id, action) {
+  const v = views.get(id);
+  if (!v) { fail(`${id}: window closed`); return; }
+  log("action", `${id}: ${JSON.stringify(action)}`);
   if (mode === "websocket" && ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "action", app: currentApp, req: buildReq(action) }));
+    ws.send(JSON.stringify({ type: "action", app: id, req: buildReq(action) }));
     return; // UI updates via the `changes` broadcast; result via action_result
   }
   // HTTP fallback (also used per-call while a ws reconnect is in flight).
   try {
-    const out = await postAction(action);
-    log("action", `-> ${JSON.stringify(out)}`);
-    if (out.status === "err") fail(`action rejected: ${out.error}`);
+    const out = await postAction(id, action);
+    log("action", `${id} -> ${JSON.stringify(out)}`);
+    if (out.status === "err") fail(`${id}: action rejected: ${out.error}`);
     else if (Array.isArray(out.changes)) stats.changes += out.changes.length;
-    await refresh();
+    await syncDomain(id);
+    if (views.get(id) === v) rerender(v, `refresh rev=${domainRev(id)}`);
   } catch (e) {
-    fail(`action failed: ${e.message}`);
+    fail(`${id}: action failed: ${e.message}`);
   }
 }
 
-// HTTP fallback refresh: refetch only the current app's domain.
-async function refresh() {
-  await syncDomain(currentApp);
-  rerender(`refresh rev=${currentRev()}`);
-}
-
-function rerender(reason) {
-  if (!guest || !currentApp) return;
-  // During an app switch `guest` can still be the previous app's module —
-  // don't feed it the new app's trees.
-  const cached = guestCache.get(currentApp);
-  if (!cached || cached.guest !== guest) return;
+// Re-frame one window: its guest is called with that app's domain mirror.
+function rerender(v, reason) {
+  if (!v.guest) return;
   let scene;
   try {
-    scene = callFrame({ user, now: Date.now(), trees: currentTrees() });
+    scene = callFrame(v.guest, { user, now: Date.now(), trees: domainTrees(v.id) });
   } catch (e) {
-    fail(`frame ${currentApp}: ${e.message || e}`);
+    fail(`frame ${v.id}: ${e.message || e}`);
     return;
   }
-  renderScene(scene);
-  log("frame", `${reason} — ${Object.keys(currentTrees()).length} tree paths`);
+  renderScene(v, scene);
+  v.rev.textContent = `rev ${domainRev(v.id)}`;
+  log("frame", `${v.id}: ${reason} — ${Object.keys(domainTrees(v.id)).length} tree paths`);
 }
 
 // ================= scene renderer: keyed diff =================
@@ -884,10 +895,9 @@ function rerender(reason) {
 // index-path "0.1.2" is stored implicitly by position — children of a
 // column/row line up 1:1 with `node.children`, so a recursive pairwise diff
 // keeps unchanged subtrees' DOM nodes untouched. Changed leaves get a brief
-// .flash outline; a MutationObserver on #scene counts real DOM mutations as
-// ground truth next to the diff's own estimate.
-let prevRoot = null;  // last rendered scene root (proto::Node JSON)
-let rootEl = null;    // its DOM element, child of #scene
+// .flash outline; a MutationObserver on #windows counts real DOM mutations
+// as ground truth next to the diff's own estimate. The diff state lives on
+// each view (`v.prevRoot`, `v.rootEl`) — every window renders independently.
 
 function countNodes(n) {
   let c = 1;
@@ -909,7 +919,7 @@ function flashEl(e) {
   e._flashT = setTimeout(() => e.classList.remove("flash"), 500);
 }
 
-function buildNode(n, path, d) {
+function buildNode(n, path, d, app) {
   // d.muts counts DOM-level ops (element create, text/value set, child
   // attach) — an estimate shown next to the MutationObserver's record count.
   const bump = () => { d.muts++; };
@@ -922,7 +932,7 @@ function buildNode(n, path, d) {
       e._key = path;
       const kids = n.children || [];
       for (let i = 0; i < kids.length; i++) {
-        e.appendChild(buildNode(kids[i], `${path}.${i}`, d));
+        e.appendChild(buildNode(kids[i], `${path}.${i}`, d, app));
         bump();
       }
       return e;
@@ -941,7 +951,7 @@ function buildNode(n, path, d) {
       b._action = n.action;               // latest action payload, no DOM cost
       b.textContent = n.label;
       bump();
-      b.onclick = () => sendAction(b._action);
+      b.onclick = () => sendAction(app, b._action);
       return b;
     }
     case "input": {
@@ -961,7 +971,7 @@ function buildNode(n, path, d) {
       const send = () => {
         const action = Object.assign({}, w._action, { text: inp.value });
         inp._dirty = false;
-        sendAction(action);
+        sendAction(app, action);
       };
       inp.onkeydown = (e) => { if (e.key === "Enter") send(); };
       bump();
@@ -986,9 +996,9 @@ function buildNode(n, path, d) {
 // Patch `el` (DOM for scene node `o`) in place to render `n`.
 // Returns the element to keep — `el` itself, or a replacement the caller
 // must insert. `d` accumulates {muts, changed, flashes} for this update.
-function patchNode(el, o, n, path, d) {
+function patchNode(el, o, n, path, d, app) {
   if (!el || !o || o.kind !== n.kind) {
-    const ne = buildNode(n, path, d);
+    const ne = buildNode(n, path, d, app);
     d.changed += countNodes(n);
     d.flashes.push(ne);
     return ne;
@@ -996,7 +1006,7 @@ function patchNode(el, o, n, path, d) {
   switch (n.kind) {
     case "column":
     case "row":
-      patchChildren(el, o.children || [], n.children || [], path, d);
+      patchChildren(el, o.children || [], n.children || [], path, d, app);
       return el;
     case "text":
       if (o.text !== n.text) {
@@ -1035,7 +1045,7 @@ function patchNode(el, o, n, path, d) {
     }
     default:
       if (JSON.stringify(o) !== JSON.stringify(n)) {
-        const ne = buildNode(n, path, d);
+        const ne = buildNode(n, path, d, app);
         d.changed += countNodes(n);
         d.flashes.push(ne);
         return ne;
@@ -1046,12 +1056,12 @@ function patchNode(el, o, n, path, d) {
 
 // Children of a column/row map 1:1 onto its DOM children by index — the
 // node's key-path IS its position, so pairwise patching is exact.
-function patchChildren(container, oldKids, newKids, path, d) {
+function patchChildren(container, oldKids, newKids, path, d, app) {
   const els = Array.from(container.children);
   const m = Math.min(els.length, newKids.length);
   for (let i = 0; i < m; i++) {
     const p = `${path}.${i}`;
-    const ne = patchNode(els[i], oldKids[i], newKids[i], p, d);
+    const ne = patchNode(els[i], oldKids[i], newKids[i], p, d, app);
     if (ne !== els[i]) {
       container.replaceChild(ne, els[i]);
       d.muts++;
@@ -1059,7 +1069,7 @@ function patchChildren(container, oldKids, newKids, path, d) {
   }
   for (let i = m; i < newKids.length; i++) {
     const p = `${path}.${i}`;
-    const ne = buildNode(newKids[i], p, d);
+    const ne = buildNode(newKids[i], p, d, app);
     container.appendChild(ne);
     d.muts++;
     d.changed += countNodes(newKids[i]);
@@ -1072,28 +1082,31 @@ function patchChildren(container, oldKids, newKids, path, d) {
   }
 }
 
-function renderScene(scene) {
+// Re-render one window's scene: full build on first frame, pairwise
+// keyed diff afterwards. `v` carries the diff state so windows never
+// share DOM or invalidate each other's subtree cache.
+function renderScene(v, scene) {
   const newRoot = scene && scene.root ? scene.root : { kind: "text", text: "(empty scene)" };
   const d = { muts: 0, changed: 0, flashes: [] };
   const obsMark = { total: obsTotal, attr: obsAttr };
-  if (!rootEl || !prevRoot) {
-    sceneEl.textContent = "";
-    rootEl = buildNode(newRoot, "0", d);
-    sceneEl.appendChild(rootEl);
+  if (!v.rootEl || !v.prevRoot) {
+    v.sceneEl.textContent = "";
+    v.rootEl = buildNode(newRoot, "0", d, v.id);
+    v.sceneEl.appendChild(v.rootEl);
     d.muts++;
     d.changed = countNodes(newRoot);
-    d.flashes.push(rootEl);
+    d.flashes.push(v.rootEl);
   } else {
-    const ne = patchNode(rootEl, prevRoot, newRoot, "0", d);
-    if (ne !== rootEl) {
-      sceneEl.replaceChild(ne, rootEl);
+    const ne = patchNode(v.rootEl, v.prevRoot, newRoot, "0", d, v.id);
+    if (ne !== v.rootEl) {
+      v.sceneEl.replaceChild(ne, v.rootEl);
       d.muts++;
-      rootEl = ne;
+      v.rootEl = ne;
     }
   }
-  prevRoot = newRoot;
+  v.prevRoot = newRoot;
   for (const e of d.flashes) flashEl(e);
-  stats.last = { total: countNodes(newRoot), changed: d.changed, diff: d.muts, obs: null, obsAttr: null };
+  stats.last = { app: v.id, total: countNodes(newRoot), changed: d.changed, diff: d.muts, obs: null, obsAttr: null };
   stats.totals.diff += d.muts;
   paintStats();
   // MutationObserver callbacks are delivered as a microtask after the DOM
@@ -1105,12 +1118,13 @@ function renderScene(scene) {
   }, 0);
 }
 
-// Ground truth: every real DOM mutation inside the scene container.
+// Ground truth: every real DOM mutation inside the windows container —
+// counts mutations across all app windows together.
 const sceneObserver = new MutationObserver((recs) => {
   obsTotal += recs.length;
   for (const r of recs) if (r.type === "attributes") obsAttr++;
 });
-sceneObserver.observe(sceneEl, { childList: true, subtree: true, characterData: true, attributes: true });
+sceneObserver.observe(windowsEl, { childList: true, subtree: true, characterData: true, attributes: true });
 
 // ================= boot =================
 paintStats();
