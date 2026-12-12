@@ -6,4 +6,4 @@
 **/.wrangler
 **/build
 /mobile/**/target
-/mobile/**/dist
+/mobile/**/dist*/
